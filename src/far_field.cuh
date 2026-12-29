@@ -1,0 +1,183 @@
+#pragma once
+#include "diffraction.hpp"
+#include "transport.cuh"
+#include <vector>
+
+namespace eik {
+// Alternative aperture convention. Each illuminated patch generates
+// one piece of the negative projected shadow. Visible outgoing parts
+// are obtained by tracing backwards through the same cavity opening.
+struct Project {
+    const Shape* model;
+    Mode* rows;
+    int count, direct;
+    int* overflow;
+    EHD void operator()(int i) const {
+        Mode& r = rows[i];
+        if (i < direct) rows[count + i].set(r.panel, r.wave, r.support);
+        int face = r.panel % faces;
+        const Face& f = model->f[face];
+        Branch b[2];
+        int n = split(f, r.wave.d, model->n, b);
+        int k = dot(f.n, r.wave.d) > 0. ? 1 : 0;
+        if (n <= k) {
+            r.panel = -1;
+            return;
+        }
+        through_opening(*model, face, -b[k].d, r.support);
+        if (r.support.n > Mask::limit) add(overflow);
+        if (r.support.area() <= 1.e-17) {
+            r.panel = -1;
+            return;
+        }
+        r.wave = {b[k].d, r.wave.delay + b[k].optical, b[k].F * r.wave.value};
+    }
+};
+struct Histogram {
+    const Mode* mode;
+    int* counts;
+    EHD void operator()(int i) const {
+        if (mode[i].panel >= 0) add(counts + mode[i].panel / faces);
+    }
+};
+struct PrepareSources {
+    const Shape* model;
+    const Mode* mode;
+    int* next;
+    Source* dst;
+    int projectedCount;
+    EHD void operator()(int i) const {
+        const Mode& m = mode[i];
+        if (m.panel < 0) return;
+        int j = add(next + m.panel / faces);
+        int face = m.panel % faces;
+        const Wave& w = m.wave;
+        if (!projectedCount) {
+            dst[j] = source(*model, face, m.support, w.d, w.value, w.delay, i);
+            return;
+        }
+        const auto& f = model->f[face];
+        bool shadow = i >= projectedCount;
+        double jac = f.area * (1. + f.tri) * (signed_area(m.support) < 0. ? -1. : 1.);
+        if (shadow) jac *= -fabs(dot(w.d, f.n));
+        Source a{{}, w.d, w.delay, jac, face + (shadow ? faces : 0), i};
+        a.current.add(shadow ? w.d : f.n, w.d, 1., w.value);
+        dst[j] = a;
+    }
+};
+struct Tile {
+    int first, end, pose;
+};
+struct Radiation {
+    const Shape* shape;
+    const Mode* rows;
+    const Source* sources;
+    const Tile* tiles;
+    const Detector* detectors;
+    Jones* result;
+    int width, stride;
+    double kH;
+    EHD Jones integrate(int first, int end, const Detector& det) const {
+        Jones sum{};
+        for (int i = first; i < end; ++i) {
+            const auto& a = sources[i];
+            sum = sum + radiate(shape->f[a.face % faces], rows[a.index].support, a, det, kH);
+        }
+        return sum;
+    }
+    // Neighbouring GPU lanes read the same polygon for different
+    // scattering directions. Only the tile sum uses atomic additions.
+    EHD void operator()(int i) const {
+#ifdef __CUDA_ARCH__
+        int p = i % stride;
+        if (p >= width) return;
+        Tile tile = tiles[i / stride];
+        int j = tile.pose * width + p;
+        Jones a = integrate(tile.first, tile.end, detectors[j]);
+        Jones& out = result[j];
+        atomicAdd(&out.a.r, a.a.r);
+        atomicAdd(&out.a.i, a.a.i);
+        atomicAdd(&out.b.r, a.b.r);
+        atomicAdd(&out.b.i, a.b.i);
+        atomicAdd(&out.c.r, a.c.r);
+        atomicAdd(&out.c.i, a.c.i);
+        atomicAdd(&out.d.r, a.d.r);
+        atomicAdd(&out.d.i, a.d.i);
+#else
+        (void)i;
+#endif
+    }
+};
+
+// Group the patches once by incidence. All wavelengths and detectors
+// share the same mask geometry, Jones coefficients and optical delays.
+struct FarField {
+    Device& d;
+    const Shape* shape;
+    const Mode* rows;
+    std::vector<int> begin;
+    Buffer<Source> src;
+    Buffer<Tile> tiles;
+    Buffer<Detector> det;
+    Buffer<Jones> result;
+    FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount)
+        : d(dev), shape(s), rows(data.p), begin(batch + 1), src(dev), tiles(dev), det(dev), result(dev) {
+        int physical = n;
+        if (shadowCount) {
+            data.grow(n + shadowCount, n);
+            rows = data.p;
+            Buffer<int> errors(d, 1);
+            errors.clear();
+            d.run(n, Project{s, data.p, n, shadowCount, errors.p});
+            if (errors.one()) throw std::runtime_error("projected patch exceeds vertex capacity");
+            n += shadowCount;
+        }
+        Buffer<int> cursor(d, batch);
+        cursor.clear();
+        d.run(n, Histogram{rows, cursor.p});
+        cursor.get(begin.data() + 1, batch);
+        for (int i = 0; i < batch; ++i) begin[i + 1] += begin[i];
+        if (begin.back() < 1 || begin.back() > n) throw std::runtime_error("invalid incidence groups");
+        src.resize(begin.back());
+        cursor.set(begin.data());
+        d.run(n, PrepareSources{shape, rows, cursor.p, src.p, shadowCount ? physical : 0});
+        if (!d.cpu) {
+            std::vector<Tile> jobs;
+            constexpr int span = 64;
+            for (int i = 0; i < batch; ++i)
+                for (int j = begin[i]; j < begin[i + 1]; j += span)
+                    jobs.push_back({j, std::min(j + span, begin[i + 1]), i});
+            tiles.resize(jobs.size());
+            tiles.set(jobs.data());
+        }
+    }
+    void evaluate(const std::vector<Detector>& obs, int width, double kH, std::vector<Jones>& values) {
+        const int n = int(obs.size());
+        values.resize(n);
+        int stride = (width + 31) / 32 * 32;
+        Radiation job{shape, rows, src.p, tiles.p, nullptr, nullptr, width, stride, kH};
+        if (d.cpu) {
+#pragma omp parallel for schedule(dynamic, 4)
+            for (int j = 0; j < n; ++j) {
+                int i = j / width;
+                values[j] = job.integrate(begin[i], begin[i + 1], obs[j]);
+            }
+        } else {
+            det.resize(n);
+            result.resize(n);
+            det.set(obs.data());
+            result.clear();
+            job.detectors = det.p;
+            job.result = result.p;
+            if (tiles.size > INT_MAX / stride)
+                throw std::runtime_error("too many detector tiles, reduce --batch");
+            d.run(tiles.size * stride, job);
+            result.get(values.data(), n);
+        }
+        for (int j = 0; j < n; ++j) {
+            values[j] = obs[j].finish(values[j], kH);
+            if (!std::isfinite(values[j].sq())) throw std::runtime_error("nonfinite far field");
+        }
+    }
+};
+} // namespace eik

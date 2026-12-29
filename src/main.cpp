@@ -1,0 +1,175 @@
+#include "cli.hpp"
+#include "far_field.cuh"
+#include <chrono>
+#include <omp.h>
+#include <iomanip>
+
+namespace eik {
+using Clock = std::chrono::steady_clock;
+inline double ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+struct Output {
+    const Config& cfg;
+    std::vector<Mueller> sums;
+    std::vector<Jones> amplitudes;
+    explicit Output(const Config& c) : cfg(c) {
+        size_t n = c.sizes.size() * c.theta.size();
+        if (n > 10000000) throw std::invalid_argument("split the output into fewer sizes or angles");
+        sums.resize(n);
+        if (c.jones) amplitudes.resize(n);
+    }
+    void add(size_t index, Jones j) {
+        if (!cfg.dimensionless) j = j * Z{cfg.lambda / (2. * pi), 0.};
+        if (cfg.jones) amplitudes[index] = j;
+        Mueller m = Mueller::from(j);
+        for (int p = 0; p < 16; ++p) sums[index].m[p] += m.m[p];
+    }
+    void write() const {
+        namespace fs = std::filesystem;
+        if (!cfg.output.parent_path().empty()) fs::create_directories(cfg.output.parent_path());
+        std::ofstream out, amp;
+        out.exceptions(std::ios_base::badbit | std::ios_base::failbit);
+        out.open(cfg.output);
+        out << std::setprecision(17) << "ka,theta_deg";
+        for (int i = 1; i <= 4; ++i)
+            for (int j = 1; j <= 4; ++j) out << ",M" << i << j;
+        out << '\n';
+        if (cfg.jones) {
+            amp.exceptions(std::ios_base::badbit | std::ios_base::failbit);
+            auto path = cfg.output.parent_path() / (cfg.output.stem().string() + "_jones.csv");
+            amp.open(path);
+            amp << std::setprecision(17) << "ka,theta_deg,pp_re,pp_im,ps_re,ps_im,sp_re,sp_im,ss_re,ss_im\n";
+        }
+        size_t idx = 0;
+        double scale = 1. / (double(cfg.count) * cfg.azimuths);
+        for (double ka : cfg.sizes)
+            for (double angle : cfg.theta) {
+                out << ka << ',' << angle;
+                Mueller m = sums[idx];
+                if (cfg.sweep) m.isotropic_symmetry(angle);
+                for (double x : m.m) {
+                    double v = x * scale;
+                    if (!std::isfinite(v)) throw std::runtime_error("nonfinite Mueller element");
+                    out << ',' << v;
+                }
+                out << '\n';
+                if (cfg.jones) {
+                    const Jones& a = amplitudes[idx];
+                    amp << ka << ',' << angle;
+                    for (Z q : {a.a, a.b, a.c, a.d}) amp << ',' << q.r << ',' << q.i;
+                    amp << '\n';
+                }
+                ++idx;
+            }
+        out.close();
+        if (cfg.jones) amp.close();
+    }
+};
+struct Times {
+    double transport = 0., prepare = 0., diffraction = 0.;
+};
+inline void compute(const Config& c, Device& d, const Shape& shape, const Shape* s, int batch, Output& out,
+                    Transport& stats, Times& t) {
+    // Identical media have zero scattered field. In particular a grazing
+    // wave has a nonzero tangential trace but creates no interface event.
+    if (shape.n == 1.) return;
+    Sequence sequence(c);
+    Buffer<Mode> rows(d);
+    for (int first = 0; first < c.count; first += batch) {
+        int count = std::min(batch, c.count - first);
+        auto start = Clock::now();
+        std::vector<Light> lights;
+        std::vector<double> phi;
+        for (int i = 0; i < count; ++i) {
+            auto pose = sequence(first + i);
+            lights.push_back(pose.light);
+            phi.push_back(pose.phi);
+        }
+        Buffer<Light> sun(d, count);
+        sun.set(lights.data());
+        int n = propagate(d, s, sun.p, count, c.depth, c.tau, true, rows, stats);
+        if (c.automatic && stats.remaining)
+            throw std::runtime_error(std::to_string(stats.remaining) +
+                                     " patches still active at --max-depth " + std::to_string(c.depth) +
+                                     ", raise the cap or set --depth explicitly");
+        t.transport += ms(start);
+        start = Clock::now();
+        FarField far(d, s, rows, n, count, c.projected ? stats.lastDirect : 0);
+        d.sync();
+        t.prepare += ms(start);
+        start = Clock::now();
+        std::vector<Detector> detectors;
+        std::vector<Jones> values;
+        const size_t directions = c.theta.size() * c.azimuths;
+        for (size_t begin = 0; begin < directions;) {
+            const int width = int(std::min<size_t>(256, directions - begin));
+            detectors.clear();
+            detectors.reserve(width * count);
+            for (int j = 0; j < count; ++j)
+                for (int q = 0; q < width; ++q) {
+                    size_t id = begin + q;
+                    double theta = c.theta[id % c.theta.size()] * pi / 180.;
+                    double azimuth = phi[j] + 2. * pi * (id / c.theta.size()) / c.azimuths;
+                    detectors.push_back(Detector::make(lights[j], theta, azimuth));
+                }
+            for (size_t k = 0; k < c.sizes.size(); ++k) {
+                far.evaluate(detectors, width, c.sizes[k] / shape.req, values);
+                for (int j = 0; j < count; ++j)
+                    for (int q = 0; q < width; ++q) {
+                        size_t index = k * c.theta.size() + (begin + q) % c.theta.size();
+                        out.add(index, values[j * width + q]);
+                    }
+            }
+            begin += width;
+        }
+        t.diffraction += ms(start);
+    }
+}
+int run(const Config& c) {
+    auto start = Clock::now();
+    if (c.threads) omp_set_num_threads(c.threads);
+    Shape shape(c.n, c.diameter, c.mu);
+    Device d(c.cpu);
+    int batch = c.batch ? c.batch : (c.cpu ? 1 : int(std::clamp<size_t>(d.budget / (32u << 20), 1, 128)));
+    batch = std::min(batch, c.count);
+    Output out(c);
+    Buffer<Shape> body(d, 1);
+    body.set(&shape);
+    Transport stats;
+    Times t;
+    double init = ms(start);
+    compute(c, d, shape, body.p, batch, out, stats, t);
+    out.write();
+    std::cerr << "Mueller: " << c.output << '\n';
+    if (stats.remaining)
+        std::cerr << "Fixed depth left " << stats.remaining
+                  << " final patches. Later interactions omitted.\n";
+    std::cout << std::setprecision(16) << "{\"backend\":\"" << (d.cpu ? "cpu" : "cuda")
+              << "\",\"orientations\":" << c.count << ",\"batch\":" << batch
+              << ",\"phi_points\":" << c.azimuths << ",\"theta_points\":" << c.theta.size()
+              << ",\"averaged\":" << int(c.sweep) << ",\"phi_offset_deg\":" << c.phi;
+    if (c.sweep)
+        std::cout << ",\"seed\":" << c.seed;
+    else
+        std::cout << ",\"beta_deg\":" << c.beta << ",\"gamma_deg\":" << c.gamma;
+    std::cout << ",\"auto_depth\":" << int(c.automatic) << ",\"depth_cap\":" << c.depth
+              << ",\"diffraction\":\"" << (c.projected ? "projected" : "surface")
+              << "\",\"dimensionless\":" << int(c.dimensionless) << ",\"index\":" << c.n << ",\"mu\":" << c.mu
+              << ",\"D_over_H\":" << c.diameter << ",\"wavelength_um\":" << c.lambda << ",\"ka\":[";
+    for (size_t k = 0; k < c.sizes.size(); ++k) std::cout << (k ? "," : "") << c.sizes[k];
+    std::cout << "],\"cutoff\":" << c.tau << ",\"modes\":" << stats.modes << ",\"depth\":" << stats.depth
+              << ",\"at_limit\":" << stats.remaining << ",\"tir\":" << stats.tir
+              << ",\"resident_steps\":" << stats.resident << ",\"parallel_steps\":" << stats.parallel
+              << ",\"peak_buffers_MiB\":" << double(d.peak) / 1048576. << ",\"startup_ms\":" << init
+              << ",\"transport_ms\":" << t.transport << ",\"prepare_ms\":" << t.prepare
+              << ",\"diffraction_ms\":" << t.diffraction << ",\"total_ms\":" << ms(start) << "}\n";
+    return 0;
+}
+} // namespace eik
+int main(int argc, char** argv) try {
+    return eik::run(eik::Config(argc, argv));
+} catch (const std::exception& e) {
+    std::cerr << "fem: " << e.what() << '\n';
+    return 1;
+}

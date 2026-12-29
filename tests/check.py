@@ -1,0 +1,134 @@
+"""Small end-to-end checks. No external solver or Python packages required."""
+import cmath
+import csv
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def table(file):
+    with file.open() as stream:
+        rows = list(csv.reader(stream))
+    data = [[float(v) for v in row] for row in rows[1:]]
+    require(data and all(math.isfinite(v) for row in data for v in row),
+            "empty or nonfinite output")
+    return data
+
+
+def run(binary, *opts, fail=False):
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "nested" / "mueller.csv"
+        p = subprocess.run([binary, *map(str, opts), "--output", str(path)],
+                           capture_output=True, text=True)
+        if fail:
+            require(p.returncode and not path.exists(), "accepted invalid run " + str(opts))
+            return
+        require(p.returncode == 0, p.stderr)
+        jones = path.with_name("mueller_jones.csv")
+        return json.loads(p.stdout), table(path), table(jones) if jones.exists() else []
+
+
+def compare(lhs, rhs):
+    require(len(lhs) == len(rhs) > 0, "row count")
+    worst = 0.
+    for a, b in zip(lhs, rhs):
+        require(a[:2] == b[:2] and len(a) == len(b), "different grid")
+        scale = max(1e-14, *map(abs, b[2:]))
+        worst = max(worst, max(abs(x-y) for x, y in zip(a[2:], b[2:])) / scale)
+    return worst
+
+
+def slab(binary, method):
+    # At axial incidence only the parallel end faces radiate on the axis.
+    # Compare complex Jones amplitudes with the infinite reflection series.
+    _, _, rows = run(binary, "--mu", 0, "--beta", 0, "--gamma", 0, "--jones",
+                     "--diffraction", method, "--ka-list", "7,21", "--theta-points", 2, "--cutoff", "1e-24")
+    n, wavelength = 1.3116, .532
+    area = 1.5 * math.sqrt(3) * .35**2
+    radius = (3 * area / (4 * math.pi))**(1/3)
+    r = (1 - n) / (1 + n)
+    worst = 0.
+    for ka, theta, *values in rows:
+        k = ka / radius
+        z = cmath.exp(1j*n*k)
+        trans = (1-r*r) * z / (1-r*r*z*z)
+        refl = r * (1-z*z) / (1-r*r*z*z)
+        factor = 1j * k*k * area * wavelength / (2*math.pi)**2
+        q = cmath.exp(-1j*k)
+        p = factor * (1-trans*q if theta == 0 else refl*q)
+        expected = [p, 0., 0., p if theta == 0 else -p]
+        actual = [complex(*values[j:j+2]) for j in range(0, 8, 2)]
+        worst = max(worst, max(abs(a-b) for a, b in zip(expected, actual)) / abs(p))
+    print("axial series", binary, method, worst)
+    require(worst < 1e-9, "round-trip phase or Fresnel coefficient")
+
+
+def main():
+    cpu = sys.argv[1]
+    for binary in sys.argv[1:]:
+        for method in ["surface", "projected"]:
+            slab(binary, method)
+    for args in [("--max-depth", 1), ("--mu", 1), ("--ri", 1.3, .01),
+                 ("--ka-list", "1,1"), ("--phi-points", 2, "--jones"),
+                 ("--orientations", 2, "--beta", 30), ("--diffraction", "unknown"),
+                 ("--particle", 2, 1, .7), ("--theta-range", 180, 90)]:
+        run(cpu, *args, fail=True)
+    for method in ["surface", "projected"]:
+        opts = ["--diffraction", method, "--jones", "--theta-points", 13, "--phi", 37]
+        with tempfile.TemporaryDirectory() as work:
+            grid = Path(work) / "theta.txt"
+            grid.write_text("0 10.1 90 180\n")
+            _, subset, _ = run(cpu, "--diffraction", method, "--theta-grid-file", grid,
+                               "--particle", 1, 2, 1.4, "--depth", 2)
+            require([row[1] for row in subset] == [0, 10.1, 90, 180], "custom theta grid")
+            k = 2*math.pi/.532
+            eq = (3*1.5*math.sqrt(3)*.7**2*2/(4*math.pi))**(1/3)
+            require(math.isclose(subset[0][0], k*eq), "equal-volume radius")
+        for beta in [0, 31]:
+            _, m, _ = run(cpu, "--ka", 7, "--beta", beta, "--ri", 1, 0, *opts)
+            require(all(not any(row[2:]) for row in m), "identical media")
+        c, m, j = run(cpu, "--ka-list", "7,15", "--depth", 5, *opts)
+        require(c["at_limit"] and len(m) == 26 and len(j) == 26, "explicit depth or sizes")
+        _, single, _ = run(cpu, "--k-eq", 15, "--particle", 10, 1, .7, 48.81407483429036,
+                           "--max-reflections", 5, *opts)
+        require(compare(single, m[13:]) < 1e-8, "rescaling or shape conversion")
+        _, dim, _ = run(cpu, "--ka", 7, "--dimensionless", "--depth", 5, *opts)
+        factor = (.532/(2*math.pi))**2
+        dim = [a[:2]+[x*factor for x in a[2:]] for a in dim]
+        require(compare(m[:13], dim) < 1e-12, "differential cross section scale")
+        for a, b in zip(m, j):
+            intensity = .5 * sum(x*x for x in b[2:])
+            require(math.isclose(a[2], intensity, rel_tol=1e-12), "Jones / Mueller")
+        pose = ["--orientations", 3, "--seed", 22, "--ka", 7, "--depth", 6,
+                "--diffraction", method, "--phi-points", 4, "--theta-points", 67]
+        _, grouped, _ = run(cpu, "--batch", 3, *pose)
+        _, serial, _ = run(cpu, "--batch", 1, *pose)
+        require(compare(grouped, serial) < 1e-12, "batch dependence")
+        require(all(row[k+2] == 0 for row in grouped for k in [2,3,6,7,8,9,12,13]),
+                "missing mirror partner")
+        if len(sys.argv) > 2:
+            gpu = sys.argv[2]
+            _, device, _ = run(gpu, "--batch", 2, *pose)
+            # A very long train of consecutive internal reflections.
+            deep = ["--ka", 7, "--beta", 46.450865162483645, "--gamma", 2.385726383985798,
+                    "--cutoff", "1e-7", *opts]
+            cpuinfo, _, a = run(cpu, *deep)
+            gpuinfo, _, b = run(gpu, *deep)
+            worst = max(compare(grouped, device), compare(a, b))
+            print(method, "CPU / CUDA", worst, "max depth", gpuinfo["depth"],
+                  "parallel steps", gpuinfo["parallel_steps"])
+            require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
+            require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    print("CLI checks passed")
+
+
+if __name__ == "__main__":
+    main()
