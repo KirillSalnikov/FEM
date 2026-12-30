@@ -1,5 +1,6 @@
 #pragma once
 // Included after the box integral in pair_average.hpp.
+#include "ray_fans.hpp"
 namespace pairs {
 struct SlabPilot {
     Vec n, u, v;
@@ -9,6 +10,7 @@ struct SlabPilot {
     int tilt = -1;
     int turn = 0;
     bool reverseSymmetry = false;
+    FanPaths fan;
     // A perpendicular pair of planes rotates directions by pi around
     // their intersection. Opposite axes specify the same rotation.
     static void axes(std::vector<SlabPilot>& out, const Mesh& mesh, const Shape& s) {
@@ -85,9 +87,19 @@ struct SlabPilot {
     // Here retain only rays with both the direction and first variation
     // of the assumed reflection (or half-turn) in this chart.
     void aligned(MeshPacket& row, const Mesh& mesh, const Shape& shape, double kH, double h, double c,
-                 double psi, int depth, double tau, double flux, double aperture) const {
+                 double psi, int depth, double tau, double flux, double aperture, double x0 = 0.,
+                 int slices = 1) const {
         Vec e = u * cos(psi) + v * sin(psi), f = v * cos(psi) - u * sin(psi);
         Vec p = turn ? n : e, q = turn ? e : n, sy = cross(p, q);
+        // The shifted knot follows the same parallel transport of p
+        // used by SlabChart::sample. q=(x,0,r) in the (u,v,n) frame.
+        double x = slices > 1 ? x0 / (kH * h * width) : 0., r = sqrt(1. - x * x);
+        Vec U = u * r - n * x;
+        if (slices > 1) {
+            q = u * x + n * r;
+            p = U * cos(psi) + v * sin(psi);
+            sy = cross(p, q);
+        }
         Vec d = p * c - q * h, out = p * c + q * h;
         Frame input{p * h + q * c, sy}, detector{q * c - p * h, sy};
         Light l(0., 0.);
@@ -96,12 +108,15 @@ struct SlabPilot {
         Vec gx = turn ? (e * c - n * h) : u - n * (c * cos(psi) / h),
             gy = turn ? f : v - n * (c * sin(psi) / h);
         MeshTrace trace;
-        trace.run<true>(mesh, 0, l, shape.n, depth, tau, true, flux, aperture);
+        if (!fan.empty())
+            fan.trace(trace, mesh, l, shape, depth, tau, flux, aperture);
+        else
+            trace.run<true>(mesh, 0, l, shape.n, depth, tau, true, flux, aperture);
         int order = turn ? 1 : -1;
         auto map = [&](Vec w) { return (n * (2. * dot(w, n)) - w) * order; };
         for (auto& hit : trace.output) {
             auto& w = hit.wave;
-            if (norm2(w.d - out) > 1.e-18) continue;
+            if (norm2(w.d - map(d)) > 1.e-18) continue;
             auto& panel = shape.facet(hit.panel);
             double area = panel.jacobian() * hit.support.area();
             Vec X{};
@@ -143,10 +158,22 @@ struct SlabPilot {
                 a.eta = -(dot(I + X, v) + c * sin(psi) * dot(I - X, n) / h) / height;
                 a.omega = c * kH * dot(I - X, f);
             }
+            if (slices > 1) {
+                // Use the physical Fresnel product at this incidence,
+                // before linearising the remaining aperture phase.
+                // dp/dx, dp/dy and dq/dx use unit-sphere coordinates.
+                Vec dpdy = (v * (x * cos(psi)) + (n + q) * sin(psi)) * (-1. / (1. + r));
+                Vec dpdx = (u * (-x / r) - n) * cos(psi), dqdx = u - n * (x / r);
+                a.omega = kH * c * dot(v * cos(psi) - U * sin(psi), I - X);
+                a.xi = (c / h * dot(dpdx, I - X) - dot(dqdx, I + X)) / width;
+                a.eta = (c / h * dot(dpdy, I - X) - dot(v, I + X)) / height;
+                a.A = a.A * (cis(kH * dot(w.d - out, X)) * specSinc(x0 * a.u));
+                a.u = 0.;
+            }
             if (a.A.sq() > 0.) row.keep(a);
         }
     }
-    static std::vector<SlabPilot> prepare(const Config& c, const Shape& s) {
+    static std::vector<SlabPilot> prepare(const Config& c, const Shape& s, bool transverse = false) {
         const auto& mesh = c.mesh;
         int order = mesh.present() ? mesh.order : 6;
         int hy = mesh.present() && !mesh.vertical ? 1 : 2, hz = mesh.present() && !mesh.horizontal ? 1 : 2;
@@ -169,6 +196,23 @@ struct SlabPilot {
             g.n = f.n;
             g.u = unit(f.u);
             g.v = unit(cross(f.n, g.u));
+            if (transverse) {
+                // A triangulated cap can be listed before a long side
+                // with exactly the same normal. Prefer the thin axis of
+                // the rectangular walls for the extra quadrature.
+                double best = 0.;
+                for (int j = i; j < s.count; ++j) {
+                    const auto& t = s.facet(j);
+                    if (norm2(t.n - g.n) > 1.e-19 || t.tri || t.rim >= 0) continue;
+                    Vec u = t.u, v = t.v;
+                    double a = norm2(u), b = norm2(v);
+                    double score = fabs(a - b) * t.area;
+                    if (score <= best) continue;
+                    best = score;
+                    g.u = unit(a < b ? u : v);
+                    g.v = unit(cross(g.n, g.u));
+                }
+            }
             for (int j = i; j < s.count; ++j) {
                 const auto& h = s.facet(j);
                 if (norm2(h.n - g.n) > 1.e-19) continue;
@@ -225,7 +269,12 @@ struct SlabPilot {
                 }
             groups.push_back(std::move(g));
         }
-        if (c.cornerPairs()) axes(groups, mesh, s);
+        if (c.cornerPairs()) {
+            if (transverse) {
+                for (auto& g : groups) g.fan.collect(s, g.n);
+            } else
+                axes(groups, mesh, s);
+        }
         return groups;
     }
     bool configure(SlabChart& t, const Shape& s, double h, double c) const {
@@ -382,7 +431,7 @@ struct SlabPilot {
     }
 };
 struct FacetControl {
-    int matchedBins = 0, turnBins = 0;
+    int matchedBins = 0, turnBins = 0, fanBins = 0;
     Buffer<SlabChart> charts;
     Buffer<Packet> rows;
     FacetControl(Device& d) : charts(d), rows(d) {}
@@ -392,11 +441,22 @@ struct FacetControl {
         const auto& mesh = cfg.mesh;
         if (mesh.present()) s.attach(mesh.panels.data(), int(mesh.panels.size()), mesh.req, mesh.rims.data());
         auto groups = SlabPilot::prepare(cfg, s);
+        // Keep the basis and ray selection for the cone independent
+        // of the other angles requested by the user.
+        const int slicesPerBin = cfg.fanSlices();
+        auto inBand = [&](double angle) { return slicesPerBin && angle >= 118. && angle < 170.; };
+        std::vector<SlabPilot> transverse;
+        if (std::any_of(cfg.theta.begin(), cfg.theta.end(), inBand))
+            transverse = SlabPilot::prepare(cfg, s, true);
+        auto select = [&](int i) -> const std::vector<SlabPilot>& {
+            return inBand(cfg.theta[i]) ? transverse : groups;
+        };
         if (groups.empty()) return;
         struct Work {
             int id, group, first, count;
             double h, c, scale, K, limit;
             bool matched;
+            int slices;
         };
         std::vector<Work> jobs;
         std::vector<SlabChart> geom;
@@ -407,17 +467,17 @@ struct FacetControl {
             double h = sin(cfg.theta[i] * pi / 360.), c = cos(cfg.theta[i] * pi / 360.);
             start.push_back(int(geom.size()));
             if (cfg.theta[i] > 180. - 1.e-7 && cfg.theta[i] < 180.) continue;
-            for (int a = 0; a < int(groups.size()); ++a) {
-                const auto& g = groups[a];
+            for (int a = 0; a < int(select(i).size()); ++a) {
+                const auto& g = select(i)[a];
                 double sx = kH * h * g.width, sy = kH * h * g.height;
                 if (std::min(sx, sy) < 4. * pi / .3) continue;
                 SlabChart root{};
                 if (!g.configure(root, s, h, c) || (g.tilt >= 0 && depth < 2)) continue;
                 int count = cfg.theta[i] == 180. ? 1 : cfg.pairBins;
-                bool matched = cfg.cornerPairs() && cfg.theta[i] >= 170. && depth >= 3;
+                bool matched = cfg.cornerPairs() && (cfg.theta[i] >= 170. || !g.fan.empty()) && depth >= 3;
                 double K = 0., limit = pi;
                 if (g.turn) {
-                    if (!matched || (g.turn < 0 && cfg.theta[i] == 180.)) continue;
+                    if (cfg.theta[i] < 170. || !matched || (g.turn < 0 && cfg.theta[i] == 180.)) continue;
                     sx = kH * g.width;
                     K = sy = cfg.theta[i] == 180. ? 0. : kH * g.height * c;
                     if (K > 0.) limit = fmin(pi * .5, 4. * pi / K);
@@ -426,10 +486,15 @@ struct FacetControl {
                 if (matched) matchedBins += count;
                 if (g.turn) turnBins += count;
                 int pages = matched ? 2 : 1;
-                size_t slots = size_t(count) * pages;
+                int slices = 1;
+                if (matched && depth >= 4 && g.fan.triple) {
+                    slices = slicesPerBin;
+                    fanBins += count * slices;
+                }
+                size_t slots = size_t(count) * pages * slices;
                 if (used + slots > (size_t(1) << 21) || (used + slots) > dev.budget / (4 * sizeof(Packet)))
                     throw std::runtime_error(
-                        "parallel-plane pilot exceeds memory budget, reduce --pair-control");
+                        "facet pilot exceeds memory budget, reduce --pair-control or --pair-slices");
                 if (geom.size() + g.orbit.size() >
                     std::min(size_t(1) << 22, dev.budget / (8 * sizeof(SlabChart))))
                     throw std::runtime_error("facet charts exceed memory budget, reduce theta grid");
@@ -439,6 +504,7 @@ struct FacetControl {
                     t.sx = sx;
                     t.sy = sy;
                     t.pages = pages;
+                    t.slices = slices;
                     t.turn = g.turn != 0;
                     // If the symmetry orbit already contains -n, sample
                     // the positive half of the roll on each oriented
@@ -451,7 +517,8 @@ struct FacetControl {
                     norm += t.mass;
                 }
                 jobs.push_back({i, a, int(used), count, h, c,
-                                norm / (4. * pi * sx * (g.turn ? 1. : sy) * count), K, limit, matched});
+                                norm / (4. * pi * sx * (g.turn ? 1. : sy) * count), K, limit, matched,
+                                slices});
                 used += slots;
             }
         }
@@ -463,26 +530,30 @@ struct FacetControl {
 #pragma omp parallel for schedule(dynamic) num_threads(std::min(16, omp_get_max_threads()))
         for (int k = 0; k < int(jobs.size()); ++k) try {
                 const auto& w = jobs[k];
-                const auto& g = groups[w.group];
+                const auto& g = select(w.id)[w.group];
                 Visibility eyes{mesh, {}, {}};
                 double step = 2. * pi / w.count;
-                for (int j = 0; j < w.count; ++j) {
-                    Mueller value{};
-                    if (w.matched) {
-                        MeshPacket bin{};
-                        g.aligned(bin, mesh, s, kH, w.h, w.c, (j + .5) * step, std::min(depth, 8), cfg.tau,
-                                  flux, aperture);
-                        for (int n = 0; n < bin.n; ++n)
-                            data[w.first + 2 * j + n / Packet::limit].keep(bin.entries[n]);
-                        value =
-                            g.turn ? PairMean::polarCell(bin, step, w.limit, w.K) : PairMean::cell(bin, step);
-                    } else {
-                        auto& row = data[w.first + j];
-                        g.gather(row, mesh, s, kH, w.h, w.c, (j + .5) * step, depth, flux, aperture, eyes);
-                        value = PairMean::cell(row, step);
+                for (int j = 0; j < w.count; ++j)
+                    for (int ix = 0; ix < w.slices; ix++) {
+                        Mueller value{};
+                        if (w.matched) {
+                            MeshPacket bin{};
+                            g.aligned(bin, mesh, s, kH, w.h, w.c, (j + .5) * step, std::min(depth, 8),
+                                      cfg.tau, flux, aperture, (8. * pi * ((ix + 1.) / (w.slices + 1.) - .5)),
+                                      w.slices);
+                            for (int n = 0; n < bin.n; ++n)
+                                data[w.first + 2 * (j * w.slices + ix) + n / Packet::limit].keep(
+                                    bin.entries[n]);
+                            value = g.turn ? PairMean::polarCell(bin, step, w.limit, w.K)
+                                           : PairMean::cell(bin, step, 4. * pi, w.slices);
+                        } else {
+                            auto& row = data[w.first + j];
+                            g.gather(row, mesh, s, kH, w.h, w.c, (j + .5) * step, depth, flux, aperture,
+                                     eyes);
+                            value = PairMean::cell(row, step);
+                        }
+                        for (int j1 = 0; j1 < 16; ++j1) means[k].m[j1] += w.scale * value.m[j1];
                     }
-                    for (int j1 = 0; j1 < 16; ++j1) means[k].m[j1] += w.scale * value.m[j1];
-                }
             } catch (...) {
 #pragma omp critical
                 { error = std::current_exception(); }

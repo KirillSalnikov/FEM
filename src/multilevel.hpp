@@ -705,6 +705,8 @@ class Integrator {
                     finePairs.tilted.rows.size)
                 << ",\"pair_ms\":" << (pairs.setupMs + finePairs.setupMs)
                 << ",\"matched_bins\":" << pairs.tilted.matchedBins + finePairs.tilted.matchedBins
+                << ",\"fan_bins\":" << pairs.tilted.fanBins + finePairs.tilted.fanBins
+                << ",\"pair_slices\":" << c.fanSlices()
                 << ",\"half_turn_bins\":" << pairs.tilted.turnBins + finePairs.tilted.turnBins;
         if (c.restore)
             out << ",\"restore_weak\":true,\"max_restored_count\":" << maxima[3]

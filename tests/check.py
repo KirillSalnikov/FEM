@@ -164,6 +164,21 @@ def pair_control(*binaries):
                             "rosette half-turn or plane continuations missing")
                     legacy, _, _ = run(binary, *common, "--pair-depth", 3, "--pair-corners", "off")
                     require(legacy["matched_bins"] == 0, "could not disable the corner control")
+                    knots = ["--pair-slices", 5]
+                    fan, all_levels, _ = run(binary, *common, "--pair-depth", 2,
+                                             "--pair-fine-depth", 4, *knots)
+                    require(fan["fan_bins"] > 0 and fan["pair_slices"] == 5,
+                            "no transverse knots on the rosette")
+                    _, one_level, _ = run(binary, *common, "--pair-depth", 4, *other, *knots)
+                    require(compare(all_levels, one_level) < 3e-8, "triple returns fail to telescope")
+                    disabled, no_fan, _ = run(binary, *common, "--pair-depth", 4, *other, "--pair-slices", 0)
+                    require(disabled["fan_bins"] == 0 and
+                            compare(no_fan[:2] + no_fan[3:], one_level[:2] + one_level[3:]) < 3e-8,
+                            "off-band result changed with transverse knots")
+                    if j == 0:
+                        fan_reference = all_levels
+                    else:
+                        require(compare(all_levels, fan_reference) < 3e-8, "transverse knots CPU/CUDA")
                     focused, changed, _ = run(binary, *common, "--pair-depth", 3, *other,
                                               "--sampling", "planes")
                     require(focused["sampling"] == "planes" and compare(out[:-1], changed[:-1]) < 3e-8,
@@ -192,6 +207,9 @@ def pair_control(*binaries):
                     require(compare(out, reference) < 3e-8, "facet controls CPU/CUDA " + str(shape))
         run(binaries[0], "--ka", 200, "--fullauto", "--pair-corners", "on", "--pair-control", 8, fail=True)
         run(binaries[0], "--ka", 200, "--fullauto", "--pair-corners", "bad", fail=True)
+        for count in (2, 64):
+            run(binaries[0], "--ka", 200, "--particle", 3, 1.75, 1, "--fullauto", "--pair-control", 8,
+                "--pair-depth", 4, "--pair-slices", count, fail=True)
         for extra in [(), ("--particle", 3, 1.75, 1, "--theta-range", 0, 174)]:
             run(binaries[0], "--ka", 200, "--fullauto", "--sampling", "planes", *extra, fail=True)
         for extra in [("--mu", .8), ("--symmetry", "none"), ("--theta-range", 0, 174)]:

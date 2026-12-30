@@ -74,6 +74,8 @@ Isotropic orientation integration (one size, default projected, depth 24)
                             per family (try 64-128, implies --mirror-control)
   --pair-depth N            pilot reflection cap (default min(6,low depth))
   --pair-fine-depth N       build a separate pilot for higher levels
+  --pair-slices N           transverse knots for 118 <= theta < 170 (0 off,
+                            1 centre or odd 3..63, default at most 17)
   --pair-corners auto|on|off
                             mesh paths near backscatter (170..180 deg)
                             auto on assemblies with --pair-fine-depth >=3
@@ -162,7 +164,14 @@ struct Config {
     bool adaptive = false, saveReplicas = false, focus = false;
     int maxSamples = 131072, lowDepth = 4, minRestored = 0;
     int pairBins = 0, pairDepth = -1, pairFineDepth = -1;
-    int pairCorners = -1;
+    int pairCorners = -1, pairSlices = -1;
+    int fanSlices() const {
+        if (!cornerPairs() || std::max(pairDepth, pairFineDepth) < 4) return 0;
+        if (pairSlices >= 0) return pairSlices;
+        // Bound storage for a dense azimuthal pilot. Independent of
+        // host and device memory, so a saved plan is reproducible.
+        return 2 * std::min(8, 512 / pairBins) + 1;
+    }
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
     bool minimumPlan = false;
@@ -475,6 +484,11 @@ struct Config {
             } else if (k == "--pair-control") {
                 mlSetting = mirrorControl = true;
                 pairBins = integer(next(), 1, 4096);
+            } else if (k == "--pair-slices") {
+                mlSetting = true;
+                pairSlices = integer(next(), 0, 63);
+                if (pairSlices && !(pairSlices & 1))
+                    throw std::invalid_argument("--pair-slices expects zero or an odd count");
             } else if (k == "--pair-corners") {
                 mlSetting = true;
                 auto mode = next();
@@ -567,6 +581,8 @@ struct Config {
         wholeCaps = !mesh.present() && mu == 0. &&
                     (caps == "whole" ||
                      (caps == "auto" && (scice || fast || tm.enabled || tirCycles > 0 || pairBins)));
+        if (pairSlices > 0 && !cornerPairs())
+            throw std::invalid_argument("--pair-slices needs --pair-control and active --pair-corners");
         if (pairCorners == 1 && (!pairBins || !mesh.present() || mesh.panels.size() > 256))
             throw std::invalid_argument(
                 "--pair-corners on requires --pair-control and a mesh with up to 256 panels");
@@ -609,6 +625,8 @@ struct Config {
             }
             if (pairBins) {
                 if (pairDepth < 0) pairDepth = std::min(6, lowDepth);
+                if (pairSlices > 0 && std::max(pairDepth, pairFineDepth) < 4)
+                    throw std::invalid_argument("--pair-slices needs a pilot depth of at least 4");
                 if (pairCorners == 1 && std::max(pairDepth, pairFineDepth) < 3)
                     throw std::invalid_argument("--pair-corners on needs a pilot depth of at least 3");
                 if (pairDepth > depth || pairFineDepth > depth)

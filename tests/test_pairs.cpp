@@ -196,9 +196,10 @@ static double facetBox(bool oblique, int sign) {
                     Vec w = cross(n, q), p0 = u * a + v * b;
                     p = p0 + cross(w, p0) + cross(w, cross(w, p0)) * (1. / (1. + D));
                 }
-                Jones field{};
-                double jac = 0.;
-                check(t.sample(q, p * .25, values.data(), field, jac), "facet box lost a rotation");
+                Jones field{}, alt{};
+                double jac = 0., extra;
+                check(t.sample(q, p * .25, values.data(), field, jac, alt, extra) && extra == 0.,
+                      "facet box lost a rotation");
                 auto m = Mueller::from(field);
                 double weight = x.w * y.w * z.w * L * L * .5 * jac / (D * t.mass);
                 for (int j = 0; j < 16; ++j) ref.m[j] += weight * m.m[j];
@@ -273,14 +274,16 @@ static double cornerBox(double K, int parity) {
             for (auto roll : grid) {
                 double a = L * roll.t;
                 Vec p = ((n * b - e * k) * cos(a) - f * sin(a)) * (K > 0. ? .17 : 0.);
-                Jones wave{};
-                double weight;
-                check(t.sample(q, p, values.data(), wave, weight), "half-turn missed its own ray");
+                Jones wave{}, alt{};
+                double weight, extra;
+                check(t.sample(q, p, values.data(), wave, weight, alt, extra) && extra == 0.,
+                      "half-turn missed its own ray");
                 auto m = Mueller::from(wave);
                 double w = (.5 * psi.w) * (4. * pi * x.w) * (L * roll.w) * weight / t.mass;
                 for (int l = 0; l < 16; ++l) ref.m[l] += w * m.m[l];
                 if (K > 0.)
-                    check(!t.sample(q, -p, values.data(), wave, weight), "two copies of the same roll");
+                    check(!t.sample(q, -p, values.data(), wave, weight, alt, extra),
+                          "two copies of the same roll");
             }
         }
     }
@@ -289,11 +292,67 @@ static double cornerBox(double K, int parity) {
     check(err < 1.e-9, "mesh half-turn integral");
     return err;
 }
+// Independent SO(3) quadrature across *all* transverse intervals,
+// including the two tapered ends. Each knot has a different packet.
+// Using the Mueller matrix of a linearly interpolated Jones amplitude
+// instead of the two weighted Mueller responses fails this test.
+static double fanBox(int sign) {
+    constexpr int bins = 8, index = 3, knots = 5;
+    const Vec n = unit(Vec{.4, -.23, -.88}), u = unit(cross(n, Vec{.81, .06, .47})),
+              v = cross(n, u) * double(sign);
+    double L = 4. * pi, step = 2. * pi / bins, dx = 2. * L / (knots + 1.);
+    SlabChart t{n, u, v, 127., 151., 0., .25, 0, bins};
+    t.pages = 2;
+    t.slices = knots;
+    t.bound = sqrt(1. - L * L * (1. / (t.sx * t.sx) + 1. / (t.sy * t.sy)));
+    std::vector<Packet> values(bins * knots * 2);
+    Mueller exact{}, ref{};
+    for (int k = 0; k < knots; ++k) {
+        MeshPacket row{};
+        for (int i = 0; i < 10; ++i) {
+            double b = 1. / (i + 1.);
+            Jones A{{.7, .1}, {-.21, .17}, {.36, .1}, {.01, -.5}};
+            A.b.r += .14 * i;
+            A.d.i += .13 * k;
+            row.keep(
+                {0., .4 + .04 * i, 2. * i - k, A * (cis(.4 * k * i) * b), .17 * i - .38 * k, -.41 + .09 * i});
+        }
+        for (int i = 0; i < row.n; ++i)
+            values[(index * knots + k) * 2 + i / Packet::limit].keep(row.entries[i]);
+        auto z = PairMean::cell(row, step, L, knots);
+        for (int j = 0; j < 16; ++j) exact.m[j] += z.m[j];
+    }
+    const auto xy = gauss(24), zgrid = gauss(18), ygrid = gauss(40);
+    for (auto z : zgrid) {
+        double psi = step * (index + .5 * (1. + z.t));
+        Vec p0 = u * cos(psi) + v * sin(psi);
+        for (int k = 0; k <= knots; ++k)
+            for (auto x : xy)
+                for (auto y : ygrid) {
+                    double X = (dx * (k + .5 * (1. + x.t)) - L) / t.sx, Y = L * y.t / t.sy;
+                    double D = sqrt(1. - X * X - Y * Y);
+                    Vec q = n * D + u * X + v * Y;
+                    Vec w = cross(n, q);
+                    Vec p = p0 + cross(w, p0) + cross(w, cross(w, p0)) * (1. / (1. + D));
+                    Jones a{}, b{};
+                    double wa = 0., wb = 0.;
+                    check(t.sample(q, p, values.data(), a, wa, b, wb), "transverse cell rejected");
+                    auto ma = Mueller::from(a), mb = Mueller::from(b);
+                    double weight = .25 * z.w * x.w * y.w * dx * L / (D * t.mass);
+                    for (int j = 0; j < 16; ++j) ref.m[j] += weight * (wa * ma.m[j] + wb * mb.m[j]);
+                }
+    }
+    double err = 0.;
+    for (int j = 0; j < 16; ++j) err = std::max(err, fabs(exact.m[j] - ref.m[j]));
+    check(err < 1.e-9, "transverse interference integral");
+    return err;
+}
 int main() {
     double worst = 0.;
     // Verify taper, one empty width, rapid phase and the asymptotic
     // branch of Si independently from the packet example.
     snellClosure();
+    for (int sign : {-1, 1}) worst = std::max(worst, fanBox(sign));
     for (int sign : {-1, 1})
         for (double K : {0., .02, 2., 18.7}) worst = std::max(worst, cornerBox(K, sign));
     for (int sign : {-1, 1})

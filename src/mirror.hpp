@@ -118,7 +118,13 @@ struct MirrorControl {
             for (int i = 0; i < chartCount; ++i) {
                 Jones z;
                 double weight;
-                if (!charts[i].sample(q, p, onFacets, z, weight)) continue;
+                Jones z2;
+                double b = 0.;
+                if (!charts[i].sample(q, p, onFacets, z, weight, z2, b)) continue;
+                if (b > 0.) {
+                    auto add = Mueller::from(z2);
+                    for (int j = 0; j < 8; ++j) m.m[even[j]] -= factor * b * add.m[even[j]];
+                }
                 auto cv = Mueller::from(z);
                 for (int j = 0; j < 8; ++j) m.m[even[j]] -= factor * weight * cv.m[even[j]];
             }

@@ -54,7 +54,7 @@ struct SlabChart {
     // beta depends on the roll of the scattering plane.
     double oblique = 0., z0 = 0., z1 = 0.;
     bool turn = false;
-    int pages = 1;
+    int pages = 1, slices = 1;
     EHD Jones fieldAt(const Packet* data, int j, double x, double y, double t) const {
         auto aim = data + offset + j * pages;
         Jones out = aim->field(x, y, t);
@@ -68,7 +68,9 @@ struct SlabChart {
         cs = sqrt(fmax(0., 1. - sn * sn));
         return t >= 0. && t <= 1.;
     }
-    EHD bool sample(Vec q, Vec p, const Packet* data, Jones& field, double& jac) const {
+    EHD bool sample(Vec q, Vec p, const Packet* data, Jones& field, double& jac, Jones& alt,
+                    double& jac2) const {
+        jac2 = 0.;
         double g = dot(q, n);
         if (turn) {
             double x = sx * g;
@@ -115,6 +117,22 @@ struct SlabChart {
         if (psi < 0.) psi += 2. * pi;
         double step = 2. * pi / count;
         int j = lo(int(psi / step), count - 1);
+        // Interpolate Mueller responses of neighbouring knots.
+        // Never add fields from different incident directions.
+        // At both endpoints of the support the response is zero.
+        if (slices > 1) {
+            double dx = 8. * pi / (slices + 1.);
+            double fi = (x + 4. * pi) / dx;
+            int k = lo(slices, int(fi));
+            double f = fmin(1., fmax(0., fi - k));
+            jac = g * mass * (1. - f);
+            field = k == 0 ? Jones{} : fieldAt(data, j * slices + k - 1, dx * f, y, psi - step * (j + .5));
+            if (k < slices) {
+                jac2 = g * mass * f;
+                alt = fieldAt(data, j * slices + k, dx * (f - 1.), y, psi - step * (j + .5));
+            }
+            return true;
+        }
         field = fieldAt(data, j, x, y, psi - step * (j + .5));
         jac = g * mass;
         return true;

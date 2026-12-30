@@ -328,18 +328,29 @@ struct PairMean {
                 primitive(L * (delta + a - b)) - primitive(L * (delta - a + b))) /
                (2. * L * a * b);
     }
-    template <int N> static Mueller cell(const EchoPacket<N>& t, double step, double Ly = 4. * pi) {
+    template <int N>
+    static Mueller cell(const EchoPacket<N>& t, double step, double Ly = 4. * pi, int slices = 1) {
+        double dx = 8. * pi / (slices + 1.);
         Mueller e{};
         Mueller diag[N]{};
         for (int i = 0; i < t.n; ++i) {
             auto& a = t.entries[i];
             diag[i] = Mueller::from(a.A);
-            double h = overlap(a.u, a.u) * overlap(a.v, a.v, 0., Ly);
+            double h = (slices == 1 ? overlap(a.u, a.u) : dx) * overlap(a.v, a.v, 0., Ly);
             for (int k = 0; k < 16; ++k) e.m[k] += diag[i].m[k] * h;
             for (int j = 0; j < i; ++j) {
                 auto& b = t.entries[j];
-                double w = specSinc(.5 * (a.omega - b.omega) * step) * overlap(a.u, b.u, a.xi - b.xi) *
-                           overlap(a.v, b.v, a.eta - b.eta, Ly);
+                // Each shifted packet has a triangular weight in x.
+                // Its Fourier transform is dx*sinc^2(dx*delta/2).
+                double delta = a.xi - b.xi;
+                double x;
+                if (slices > 1) {
+                    double phi = specSinc(.5 * dx * delta);
+                    x = dx * phi * phi;
+                } else
+                    x = overlap(a.u, b.u, delta);
+                double w =
+                    specSinc(.5 * (a.omega - b.omega) * step) * x * overlap(a.v, b.v, a.eta - b.eta, Ly);
                 auto cross = Mueller::from(a.A + b.A);
                 for (int k = 0; k < 16; ++k) e.m[k] += w * (cross.m[k] - diag[i].m[k] - diag[j].m[k]);
             }
