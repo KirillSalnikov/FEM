@@ -59,6 +59,8 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --lattice balanced|extended|mbs   rank-1 rule (default balanced)
   --allocation shared|individual    grow all active rows together or separately (shared)
   --mirror-control          analytic control variate for the six prism side walls
+  --restore-weak            add a paired level without flux and aperture screens
+                            to --fast --fullauto (keeps --cutoff and depth)
   --sampling auto|uniform|hollow|prism   importance density (auto)
   --low-depth N            depth of the coupled control (4)
   --coarse-flux F          flux threshold for the control
@@ -67,6 +69,8 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --mid-flux F             intermediate flux threshold (1e-5, three levels)
   --mid-aperture A         intermediate aperture threshold (2e-5)
   --seed N                 offset for the eight lattice shifts (373)
+  --min-restored N         minimum unscreened prefix per shift with --restore-weak
+                           in --fullauto (power of two, default min(128,cap))
   --checkpoint FILE        atomically save --fullauto after each round
   --resume FILE            resume compatible sums, update after each round
   --save-replicas          also write the eight independent estimates
@@ -113,8 +117,10 @@ inline int integer(const std::string& arg, int lo, int hi) {
     return int(x);
 }
 struct Counts {
-    int coarse = 0, fine = 0, middle = 0;
-    int at(int level) const { return level == 0 ? coarse : level == 1 ? middle : fine; }
+    int coarse = 0, fine = 0, middle = 0, restored = 0;
+    int at(int level) const {
+        return level == 0 ? coarse : level == 1 ? middle : level == 2 ? fine : restored;
+    }
 };
 inline bool powerOfTwo(int n) {
     return n > 0 && (n & (n - 1)) == 0;
@@ -128,12 +134,13 @@ struct TRequest {
 struct Config {
     TRequest tm;
     bool adaptive = false, saveReplicas = false, focus = false;
-    int maxSamples = 131072, lowDepth = 4;
+    int maxSamples = 131072, lowDepth = 4, minRestored = 0;
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
     Mesh mesh;
     Domain domain;
     bool useSymmetry = true;
+    bool restore = false;
     bool three = false, mbsLattice = false, prismFocus = false;
     bool extendedLattice = false, individual = false, mirrorControl = false;
     int midDepth = -1;
@@ -145,29 +152,35 @@ struct Config {
         std::string line;
         if (!std::getline(in, line)) throw std::invalid_argument("cannot read orientation plan: " + plan);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        three = line == "theta_deg,N_level0,N_level1,N_level2,phi_points";
+        bool four = line == "theta_deg,N_level0,N_level1,N_level2,N_level3,phi_points";
+        if (restore != four) throw std::invalid_argument("use --restore-weak with a four-level plan only");
+        three = four || line == "theta_deg,N_level0,N_level1,N_level2,phi_points";
         if (!three && line != "theta_deg,N_level0,N_level1,phi_points")
-            throw std::invalid_argument("expected columns theta_deg,N_level0,N_level1[,N_level2],phi_points");
+            throw std::invalid_argument(
+                "expected columns theta_deg,N_level0,N_level1[,N_level2[,N_level3]],phi_points");
         while (std::getline(in, line)) {
-            if (std::count(line.begin(), line.end(), ',') != (three ? 4 : 3))
+            if (std::count(line.begin(), line.end(), ',') != (four ? 5 : three ? 4 : 3))
                 throw std::invalid_argument("wrong field count in orientation plan");
             std::replace(line.begin(), line.end(), ',', ' ');
             std::istringstream row(line);
-            std::string t, a, b, h, p, more;
-            if (!(row >> t >> a) || (three && !(row >> h)) || !(row >> b >> p) || row >> more)
+            std::string t, a, b, h, p, r, more;
+            if (!(row >> t >> a) || (three && !(row >> h)) || !(row >> b) || (four && !(row >> r)) ||
+                !(row >> p) || row >> more)
                 throw std::invalid_argument("invalid orientation plan row");
             const int mid = three ? integer(h, 1, 67108864) : 0;
+            const int raw = four ? integer(r, 1, 67108864) : 0;
             double x = number(t);
             const int n = integer(a, 1, 67108864), m = integer(b, 1, 67108864), k = integer(p, 1, 65536);
             if (x < 0. || x > 180. || (!theta.empty() && x <= theta.back()) || theta.size() >= 8192)
                 throw std::invalid_argument(
                     "expected at most 8192 strictly increasing theta angles in [0,180]");
             if (!powerOfTwo(n) || !powerOfTwo(m) || m > n || !powerOfTwo(k) ||
+                (four && (!powerOfTwo(raw) || raw > m)) ||
                 (three && (!powerOfTwo(mid) || mid > n || mid < m)) || (!theta.empty() && azimuths != k))
                 throw std::invalid_argument(
                     "expected decreasing or equal dyadic counts and constant dyadic phi");
             theta.push_back(x);
-            counts.push_back({n, m, mid});
+            counts.push_back({n, m, mid, raw});
             azimuths = k;
         }
         if (in.bad() || theta.empty()) throw std::invalid_argument("empty or unreadable orientation plan");
@@ -343,6 +356,8 @@ struct Config {
             } else if (k == "--min-aperture") {
                 minAperture = real();
                 apertureSet = true;
+            } else if (k == "--restore-weak") {
+                mlSetting = restore = fast = true;
             } else if (k == "--fast")
                 fast = true;
             else if (k == "--cpu")
@@ -355,6 +370,9 @@ struct Config {
             } else if (k == "--max-orientations") {
                 autoSetting = true;
                 maxSamples = integer(next(), 16, 67108864);
+            } else if (k == "--min-restored") {
+                autoSetting = true;
+                minRestored = integer(next(), 16, 67108864);
             } else if (k == "--orientation-plan") {
                 plan = next();
                 if (plan.empty()) throw std::invalid_argument("empty orientation plan path");
@@ -442,6 +460,10 @@ struct Config {
         if (caps == "whole" && mu != 0.) throw std::invalid_argument("whole caps require a solid column");
         wholeCaps = !mesh.present() && mu == 0. &&
                     (caps == "whole" || (caps == "auto" && (scice || fast || tm.enabled)));
+        if (minRestored && (!adaptive || !restore || !powerOfTwo(minRestored) || minRestored > maxSamples))
+            throw std::invalid_argument("--min-restored needs --fullauto --restore-weak and a power of two "
+                                        "within --max-orientations");
+        if (restore && adaptive && !minRestored) minRestored = std::min(maxSamples, 128);
         if (autoSetting && !adaptive)
             throw std::invalid_argument("--rtol, --max-orientations and --allocation require --fullauto");
         if (mlSetting && !multilevel())
@@ -523,7 +545,8 @@ struct Config {
         }
         if (precision != "auto" && precision != "mixed" && precision != "double")
             throw std::invalid_argument("expected auto, double or mixed precision");
-        if (cpu && precision == "mixed" && !tm.dry) throw std::invalid_argument("mixed precision requires CUDA");
+        if (cpu && precision == "mixed" && !tm.dry)
+            throw std::invalid_argument("mixed precision requires CUDA");
         double kmax = *std::max_element(sizes.begin(), sizes.end()) / shape.req;
         double kmin = *std::min_element(sizes.begin(), sizes.end()) / shape.req;
         // Previewing the CUDA layout requires neither the toolkit nor a device.
@@ -568,7 +591,8 @@ struct Config {
         if (three && (midDepth < lowDepth || midDepth > depth))
             throw std::invalid_argument("expected low depth <= middle depth <= final depth");
         if (!three && midSet)
-            throw std::invalid_argument("middle level requires --fast --fullauto or a three-level plan");
+            throw std::invalid_argument(
+                "middle level requires --fast --fullauto or a plan with at least three levels");
         if (three && (midFlux < 0. || midAperture < 0. || !std::isfinite(midAperture * midAperture) ||
                       (!projected && midAperture > 0.)))
             throw std::invalid_argument("invalid middle thresholds");

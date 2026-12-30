@@ -20,7 +20,12 @@ LABELS = ["ka", "theta_deg"] + [f"M{i}{j}" for i in range(1, 5) for j in range(1
 def command(opt, ka, pole, prefix):
     depth = DEPTH[ka]
     state = prefix.with_suffix(".fem")
-    return [str(opt.binary.resolve()), "--ka", str(ka), "--scice-column",
+    flags = ["--restore-weak"] if getattr(opt, "restore_weak", False) else []
+    if flags and pole:
+        # Keep a deeper paired sample at exact backscatter even when the
+        # first few shifts happen to give an unusually small difference.
+        flags.extend(["--min-restored", str(min(2048, opt.limit))])
+    return [str(opt.binary.resolve()), *flags, "--ka", str(ka), "--scice-column",
             "--ri", "1.3116", "0", "--wavelength-um", ".532",
             "--fullauto", "--fast", "--precision", "mixed", "--seed", str(opt.seed),
             "--rtol", str(opt.rtol), "--max-orientations", str(opt.limit),
@@ -50,6 +55,14 @@ def read_part(prefix, ka, pole, opt):
     for key, value in required.items():
         if meta.get(key) != value:
             raise ValueError(f"{prefix}: incompatible {key}, use a separate output directory")
+    if getattr(opt, "restore_weak", False) and meta["levels"] == 3:
+        if not prefix.with_suffix(".fem").exists():
+            raise ValueError(f"{prefix}: upgrade requires the original .fem checkpoint")
+        return None
+    if meta["levels"] != (4 if getattr(opt, "restore_weak", False) else 3):
+        raise ValueError(f"{prefix}: incompatible number of levels, check --restore-weak")
+    if pole and meta["levels"] == 4 and meta.get("max_restored_count", 0) < min(2048,opt.limit):
+        return None
     if not meta["converged"] or not 0 <= meta["pointwise95"] <= opt.rtol:
         return None
     with prefix.with_suffix(".csv").open(newline="") as stream:
@@ -107,6 +120,8 @@ def main():
     parser.add_argument("--seed", type=int, default=373)
     parser.add_argument("--rtol", type=float, default=.009)
     parser.add_argument("--max-orientations", dest="limit", type=int, default=33554432)
+    parser.add_argument("--restore-weak", action="store_true",
+                        help="correct flux and aperture screening, upgrading existing checkpoints in place")
     parser.add_argument("--dry-run", action="store_true", help="print both commands without starting FEM")
     opt = parser.parse_args()
     if not 0 < opt.rtol < 1:

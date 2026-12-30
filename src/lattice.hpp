@@ -184,12 +184,11 @@ inline Precision estimate(const Replicas& data) {
     }
     return e;
 }
-// Keep running sums only at powers of two. At most three evaluations
-// are needed: a shallow approximation, optionally a screened deep one,
-// and finally the requested deep model. Each difference uses identical
-// light directions, scattering planes, and importance weights.
+// Keep running sums only at powers of two. The optional fourth level
+// restores weak paths filtered from the third. Each difference uses
+// identical light directions, scattering planes and importance weights.
 struct Record {
-    std::map<int, Replicas> prefix[3];
+    std::map<int, Replicas> prefix[4];
     int count(int level) const { return prefix[level].empty() ? 0 : prefix[level].rbegin()->first; }
     void append(int level, int n, const Mueller* batch, int stride, double theta, bool mirror = true) {
         const int old = count(level);
@@ -217,7 +216,7 @@ struct Record {
     }
     Replicas result() const {
         auto out = term(0);
-        for (int level = 1; level < 3; ++level)
+        for (int level = 1; level < 4; ++level)
             if (count(level)) {
                 auto correction = term(level);
                 for (int k = 0; k < shifts; ++k)

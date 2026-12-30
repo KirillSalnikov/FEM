@@ -106,7 +106,7 @@ class Integrator {
         Lattice rule = lattice;
         if (c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.)
             rule.focusBackscatter(kH, c.diameter);
-        const bool fine = id == 2;
+        const bool fine = id == (c.restore ? 3 : 2);
         int nt = int(ids.size());
         Buffer<Mueller> sums(d, nt * shifts);
         sums.clear();
@@ -179,7 +179,7 @@ class Integrator {
                 }
                 if (n == first) {
                     active.push_back(int(j));
-                    smallest = std::min(smallest, target[j].fine);
+                    smallest = std::min(smallest, c.restore ? target[j].restored : target[j].fine);
                 }
             }
             if (active.empty()) break;
@@ -225,18 +225,29 @@ class Integrator {
         const double a = variation(rows[j], 0, e) / c.target;
         const double b = c.three ? variation(rows[j], 1, e) / c.target : 0.;
         const double h = variation(rows[j], 2, e) / c.target;
+        const double r = c.restore ? variation(rows[j], 3, e) / c.target : 0.;
         bool low = a > .44, mid = b > (c.fast ? .34 : .4), high = h > (c.fast ? .35 : .4);
-        if (!low && !mid && !high) {
-            low = a >= std::max(b, h);
-            mid = b >= std::max(a, h);
-            high = h >= std::max(a, b);
+        bool raw = r > .4 && r > .30 * std::max({a, b, h});
+        // A newly enabled unscreened difference can be noisy at just 128
+        // samples. Refine it first if it dominates and a longer paired
+        // prefix is already present. Do not double a million good samples
+        // on the cheaper levels just to obtain 128 additional differences.
+        if (raw && t.restored < t.fine && r >= std::max({a, b, h})) low = mid = high = false;
+        if (!low && !mid && !high && !raw) {
+            double top = std::max({a, b, h, r});
+            low = a >= top;
+            mid = b >= top;
+            high = h >= top;
+            raw = c.restore && r >= top;
         }
         auto extend = [&](int n, bool yes) { return yes ? std::min(n * 2, c.maxSamples) : n; };
         const Counts prev = t;
-        t.fine = extend(prev.fine, high);
+        t.restored = extend(prev.restored, raw);
+        t.fine = std::max(t.restored, extend(prev.fine, high));
         if (c.three) t.middle = std::max(extend(prev.middle, mid), t.fine);
         t.coarse = std::max({t.fine, t.middle, extend(prev.coarse, low)});
-        return prev.coarse != t.coarse || prev.middle != t.middle || prev.fine != t.fine;
+        return prev.coarse != t.coarse || prev.middle != t.middle || prev.fine != t.fine ||
+               prev.restored != t.restored;
     }
 
     int refine(const std::vector<Precision>& err, std::vector<bool>& active,
@@ -246,6 +257,7 @@ class Integrator {
         // MORE samples. The actual Mueller matrices are never smoothed.
         int pending = int(std::count(active.begin(), active.end(), true));
         const double reserve = pending <= 5 ? .92 : (pending <= 20 ? .84 : (c.fast ? .70 : .60));
+        Counts shared;
         bool grow[3] = {};
         int next = 0;
         for (int j = 0; j < int(rows.size()); ++j)
@@ -255,13 +267,21 @@ class Integrator {
                     local[q] = err[std::clamp(j + q - 2, 0, int(rows.size()) - 1)].error();
                 std::sort(local, local + 5);
                 if (std::max(err[j].error(), local[2]) <= reserve * c.target ||
-                    (!c.individual && maxima[2] >= c.maxSamples)) {
+                    (!c.individual && maxima[c.restore ? 3 : 2] >= c.maxSamples)) {
                     active[j] = false;
                     continue;
                 }
-                if (c.individual) {
+                if (c.individual || c.restore) {
                     active[j] = refineRow(j, err[j], target[j]);
-                    if (active[j]) ++next;
+                    if (active[j]) {
+                        ++next;
+                        if (!c.individual) {
+                            shared.coarse = std::max(shared.coarse, target[j].coarse);
+                            shared.middle = std::max(shared.middle, target[j].middle);
+                            shared.fine = std::max(shared.fine, target[j].fine);
+                            shared.restored = std::max(shared.restored, target[j].restored);
+                        }
+                    }
                     continue;
                 }
                 ++next;
@@ -291,6 +311,11 @@ class Integrator {
                 }
             }
         if (c.individual || !next) return next;
+        if (c.restore) {
+            for (size_t j = 0; j < rows.size(); ++j)
+                if (active[j]) target[j] = shared;
+            return next;
+        }
         // Move the still active rows in lockstep. A hemisphere of new
         // incidence directions is transported only once at each level.
         auto extendCount = [&](int i) { return std::min(c.maxSamples, maxima[i] * (1 + int(grow[i]))); };
@@ -312,10 +337,10 @@ class Integrator {
     }
 
   public:
-    Level levels[3];
+    Level levels[4];
     long long traced = 0, priorTraced = 0, priorLimit = 0;
     double priorMs = 0., integratedMs = 0.;
-    int rounds = 0, maxima[3] = {};
+    int rounds = 0, maxima[4] = {};
     double worst = 0.;
     Integrator(const Config& cfg, Device& dev, const Shape& shape, const Shape* s, Transport& t, Times& tm,
                int batch)
@@ -327,7 +352,8 @@ class Integrator {
           levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(4096, 32 * batch), c.coarseFlux,
                   c.coarseAperture},
                  {c.midDepth, c.batch || d.cpu ? batch : std::min(1024, 8 * batch), c.midFlux, c.midAperture},
-                 {c.depth, c.batch || d.cpu ? batch : 2 * batch, c.minFlux, c.minAperture}} {
+                 {c.depth, c.batch || d.cpu ? batch : 2 * batch, c.minFlux, c.minAperture},
+                 {c.depth, c.batch || d.cpu ? batch : 2 * batch, 0., 0.}} {
         if (c.mesh.present() && !c.batch) {
             // Limit the number of uncommitted CPU fragments. Convex GPU
             // transport has no reflected branches in the exterior medium.
@@ -341,14 +367,18 @@ class Integrator {
         if (!c.batch && usePrism() && c.depth >= 64 && c.diameter <= .7 && c.minFlux > 0.) {
             int cap = 1;
             while (cap < 4096 && size_t(2 * cap) <= d.budget / (2u << 20)) cap *= 2;
-            for (auto& level : levels) level.batch = std::max(level.batch, cap);
+            for (int j = 0; j < 3; ++j) levels[j].batch = std::max(levels[j].batch, cap);
+            // Without the throughput screen, many deep trajectories can
+            // remain live. Limit the unscreened front separately.
+            levels[3].batch = std::min(cap, 512);
         }
     }
     void integrate(std::vector<Mueller>& output) {
         auto target = c.counts;
         if (c.adaptive) {
-            const int n = std::min(1024, c.maxSamples), m = std::min(128, c.maxSamples);
-            target.assign(rows.size(), Counts{n, m, c.three ? m : 0});
+            const int n = std::max(c.minRestored, std::min(1024, c.maxSamples));
+            const int m = std::max(c.minRestored, std::min(128, c.maxSamples));
+            target.assign(rows.size(), Counts{n, m, c.three ? m : 0, c.minRestored});
         }
         std::vector<bool> active(rows.size(), true);
         const auto start = Clock::now();
@@ -356,17 +386,24 @@ class Integrator {
             readState(c, rows, active, target, priorTraced, priorLimit, priorMs);
             // A previous cap may have been smaller than the startup
             // counts. Restore the minimum work of a new run at this cap.
-            for (auto& row : target) {
-                row.coarse = std::max(row.coarse, std::min(c.maxSamples, 1024));
-                row.fine = std::max(row.fine, std::min(c.maxSamples, 128));
+            for (size_t j = 0; j < target.size(); ++j) {
+                auto& row = target[j];
+                if (row.restored < c.minRestored) active[j] = true;
+                // An older three-level state may start at 128 even when
+                // the requested minimum is smaller. Use its first saved
+                // paired sum rather than referring to an absent prefix.
+                if (c.restore)
+                    row.restored = std::max({row.restored, c.minRestored, rows[j].prefix[2].begin()->first});
+                row.fine = std::max({row.fine, row.restored, std::min(c.maxSamples, 128)});
                 if (c.three) row.middle = std::max(row.middle, row.fine);
+                row.coarse = std::max({row.coarse, row.middle, row.fine, std::min(c.maxSamples, 1024)});
             }
             std::cerr << "Reusing " << priorTraced << " prior incidences from " << c.state << '\n';
         }
         std::vector<Precision> err(rows.size());
         for (;;) {
             ++rounds;
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < (c.restore ? 4 : 3); ++i)
                 if (i != 1 || c.three) fill(i, target);
             worst = 0.;
             for (size_t j = 0; j < rows.size(); ++j) {
@@ -374,7 +411,7 @@ class Integrator {
                 err[j] = estimate(row.result());
                 output[j] = err[j].mean;
                 worst = std::max(worst, err[j].error());
-                for (int i = 0; i < 3; ++i) maxima[i] = std::max(maxima[i], row.count(i));
+                for (int i = 0; i < (c.restore ? 4 : 3); ++i) maxima[i] = std::max(maxima[i], row.count(i));
             }
             integratedMs = ms(start);
             if (!c.adaptive) break;
@@ -384,14 +421,16 @@ class Integrator {
             int next = refine(err, active, target);
             std::cerr << "Round " << rounds << " | max counts " << maxima[0];
             if (c.three) std::cerr << " / " << maxima[1];
-            std::cerr << " / " << maxima[2] << " | pointwise 95% " << 100 * worst << "% | refine " << next
-                      << " rows\n";
+            std::cerr << " / " << maxima[2];
+            if (c.restore) std::cerr << " / " << maxima[3];
+            std::cerr << " | pointwise 95% " << 100 * worst << "% | refine " << next << " rows\n";
             if (!next) break;
         }
     }
     void save() const {
         auto plan = file("_plan.csv");
-        plan << "theta_deg,N_level0,N_level1" << (c.three ? ",N_level2" : "") << ",phi_points\n";
+        plan << "theta_deg,N_level0,N_level1" << (c.three ? ",N_level2" : "")
+             << (c.restore ? ",N_level3" : "") << ",phi_points\n";
         auto errors = file("_errors.csv");
         errors << "theta_deg,scaled95,ratio95,worst_element\n";
         std::ofstream shiftsOut;
@@ -407,7 +446,9 @@ class Integrator {
             auto e = estimate(values);
             plan << c.theta[j] << ',' << row.count(0) << ',';
             if (c.three) plan << row.count(1) << ',';
-            plan << row.count(2) << ',' << c.azimuths << '\n';
+            plan << row.count(2) << ',';
+            if (c.restore) plan << row.count(3) << ',';
+            plan << c.azimuths << '\n';
             errors << c.theta[j] << ',' << e.scaled << ',' << e.ratio << ",M" << e.worst / 4 + 1
                    << e.worst % 4 + 1 << '\n';
             if (c.saveReplicas)
@@ -440,8 +481,13 @@ class Integrator {
                 : c.extendedLattice ? "extended"
                                     : "balanced")
             << "\",\"allocation\":\"" << (c.individual ? "individual" : "shared")
-            << "\",\"mirror_control\":" << (c.mirrorControl ? "true" : "false")
-            << ",\"levels\":" << (c.three ? 3 : 2);
+            << "\",\"mirror_control\":" << (c.mirrorControl ? "true" : "false") << ",\"levels\":"
+            << (c.restore ? 4
+                : c.three ? 3
+                          : 2);
+        if (c.restore)
+            out << ",\"restore_weak\":true,\"max_restored_count\":" << maxima[3]
+                << ",\"restored_batch\":" << levels[3].batch << ",\"min_restored\":" << c.minRestored;
         if (c.three)
             out << ",\"mid_depth\":" << c.midDepth << ",\"mid_flux\":" << c.midFlux
                 << ",\"mid_aperture\":" << c.midAperture << ",\"max_middle_count\":" << maxima[1]

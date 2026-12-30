@@ -9,7 +9,7 @@ namespace eik {
 // schema tag. Refuse changes that would alter any individual quadrature node.
 inline std::string runIdentity(const Config& c) {
     std::ostringstream s;
-    s << "FEM-ML-2";
+    s << (c.restore ? "FEM-ML-3" : "FEM-ML-2");
     if (!c.useSymmetry) s << "-sphere";
     if (c.mesh.present()) {
         s << "-mesh " << std::hexfloat << c.mesh.req << ' ' << c.mesh.panels.size() << ' '
@@ -45,6 +45,7 @@ class StateFile {
     }
 
   public:
+    bool extendThree = false;
     StateFile(const std::filesystem::path& path, bool write, const Config& c) {
         f.exceptions(std::ios_base::badbit | std::ios_base::failbit);
         f.open(path, std::ios::binary | (write ? std::ios::out | std::ios::trunc : std::ios::in));
@@ -54,7 +55,14 @@ class StateFile {
         else {
             std::string actual(key.size(), ' ');
             f.read(actual.data(), actual.size());
-            if (key != actual)
+            // The first three levels are unchanged. Only a strictly
+            // matching three-level checkpoint may acquire a fourth level.
+            if (key != actual && c.restore) {
+                std::string old = key;
+                old.replace(0, 8, "FEM-ML-2");
+                extendThree = (actual == old);
+            }
+            if (key != actual && !extendThree)
                 throw std::runtime_error("checkpoint does not match the optical model, sampling, or grid");
         }
     }
@@ -98,7 +106,8 @@ inline void saveState(const Config& c, const std::vector<Record>& rows, const st
     f.put(elapsed);
     for (size_t i = 0; i < rows.size(); ++i) {
         f.put(uint8_t(active[i]));
-        for (const auto& level : rows[i].prefix) {
+        for (int id = 0; id < (c.restore ? 4 : 3); ++id) {
+            const auto& level = rows[i].prefix[id];
             f.put(int(level.size()));
             for (const auto& [n, values] : level) {
                 f.put(n);
@@ -117,11 +126,12 @@ inline void readState(const Config& c, std::vector<Record>& rows, std::vector<bo
     traced = f.get<long long>();
     atLimit = f.get<long long>();
     elapsed = f.get<double>();
-    const bool reconsider = cap != c.maxSamples || rtol != c.target;
+    const bool reconsider = cap != c.maxSamples || rtol != c.target || f.extendThree;
+    const bool four = c.restore && !f.extendThree;
     for (size_t j = 0; j < rows.size(); ++j) {
         auto& row = rows[j];
         active[j] = (f.get<uint8_t>() != 0) || reconsider;
-        for (int id = 0; id < 3; ++id) {
+        for (int id = 0; id < (four ? 4 : 3); ++id) {
             const int size = f.get<int>();
             if (size < 0 || size > 27 || ((size == 0) != (id == 1 && !c.three)))
                 throw std::runtime_error("invalid level count in checkpoint");
@@ -135,9 +145,9 @@ inline void readState(const Config& c, std::vector<Record>& rows, std::vector<bo
                 prev = n;
             }
         }
-        target[j] = {row.count(0), row.count(2), row.count(1)};
+        target[j] = {row.count(0), row.count(2), row.count(1), row.count(3)};
         if (!row.prefix[0].count(row.count(c.three ? 1 : 2)) ||
-            (c.three && !row.prefix[1].count(row.count(2))))
+            (c.three && !row.prefix[1].count(row.count(2))) || (four && !row.prefix[2].count(row.count(3))))
             throw std::runtime_error("unpaired correction in checkpoint");
     }
     f.close(false);

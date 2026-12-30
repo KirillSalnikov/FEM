@@ -168,12 +168,62 @@ def checkpoint(cpu):
         grown,g=attempt("grown",32,3,"--resume",path)
         straight,h=attempt("straight",32,3)
         require(g["traced"]>0 and compare(grown,straight)<1.e-11,"resuming with larger cap")
+        previous = d / "larger.fem"
+        _, frozen = attempt("old128", 128, 3, "--checkpoint", previous)
+        _, converted = attempt("smaller-start", 128, 3, "--restore-weak", "--resume", previous,
+                               "--min-restored", 16)
+        require(converted["previous_traced"] == frozen["traced"] and converted["max_restored_count"] == 128,
+                "missing paired prefix on upgrade")
         data=bytearray(path.read_bytes())
         data[-24]^=1
         path.write_bytes(data)
         attempt("damaged",32,1,"--resume",path)
         path.write_bytes(data[:len(data)//2])
         attempt("truncated",32,1,"--resume",path)
+
+
+def restore_weak(cpu, gpu=None):
+    """Equal prefixes telescope to a direct run. Checkpoint upgrades must add work only once."""
+    with tempfile.TemporaryDirectory() as work:
+        d = Path(work)
+        for exe in (cpu, gpu):
+            if not exe:
+                continue
+            state = d / ("cpu.fem" if exe == cpu else "gpu.fem")
+            base = [exe, "--scice-column", "--ka", "43", "--depth", "5", "--mid-depth", "4",
+                    "--low-depth", "2", "--fast", "--min-flux", ".002", "--min-aperture", ".001"]
+
+            def simulate(tag, *extra, code=3):
+                path = d / (tag + ".csv")
+                cmd = [*base, "--fullauto", "--theta-points", "5", "--phi-points", "4", "--rtol", "1e-10",
+                       "--max-orientations", "16", "--allocation", "individual", "--output", str(path)]
+                p = subprocess.run([*cmd, *map(str, extra)], capture_output=True, text=True)
+                require(p.returncode == code, tag + ": " + p.stderr)
+                if code == 3:
+                    return table(path), json.loads(p.stdout)
+
+            simulate("no-restore", "--min-restored", 16, code=1)
+            simulate("beyond", "--min-restored", 32, "--restore-weak", code=1)
+            simulate("bad-count", "--min-restored", 23, "--max-orientations", 32,
+                     "--restore-weak", code=1)
+            before, initial = simulate("initial", "--checkpoint", state)
+            simulate("changed", "--resume", state, "--restore-weak", "--min-flux", ".001", code=1)
+            fixed, updated = simulate("converted", "--resume", state, "--restore-weak")
+            direct, _ = simulate("direct", "--min-flux", "0", "--min-aperture", "0")
+            require(compare(before, direct) > 1e-6 and compare(fixed, direct) < 1e-6, "incorrect correction")
+            require(updated["restore_weak"] and updated["levels"] == 4 and 3 * updated["traced"] == initial["traced"]
+                    and updated["previous_traced"] == initial["traced"], "repeated an old level")
+            simulate("downgrade", "--resume", state, code=1)
+            _, same = simulate("repeat", "--resume", state, "--restore-weak")
+            require(same["traced"] == 0, "repeated fourth level")
+            grown, _ = simulate("grown", "--resume", state, "--restore-weak", "--max-orientations", 32,
+                                "--min-restored", 32)
+            plan = d / "grown_plan.csv"
+            _, replay, _ = run(exe, *base[1:], "--restore-weak", "--orientation-plan", plan)
+            require(compare(grown, replay) < 1e-6, "four-level plan differs from resumed result")
+            run(exe, *base[1:], "--orientation-plan", plan, fail=True)
+            plan.write_text("theta_deg,N_level0,N_level1,N_level2,N_level3,phi_points\n82,64,16,8,16,4\n")
+            run(exe, *base[1:], "--restore-weak", "--orientation-plan", plan, fail=True)
 
 
 def series(cpu, gpu=None):
@@ -185,6 +235,10 @@ def series(cpu, gpu=None):
         dry = subprocess.check_output([*cmd, "--dry-run"], text=True).splitlines()
         require(len(dry) == 20 and all("--scice-column" in line for line in dry)
                 and "--depth 640 " in dry[-1] and not d.exists(), "incorrect series plan")
+        both = subprocess.check_output([*cmd, "--ka", "1000", "--dry-run", "--restore-weak"],
+                                       text=True).splitlines()
+        require(len(both) == 2 and all("--restore-weak" in row for row in both), "missing fourth level")
+        require("--min-restored 2048" in both[0] and "--min-restored" not in both[1], "axis budget")
         if not gpu:
             return
         cmd += ["--binary", str(gpu), "--ka", "1000", "--rtol", "1e-8"]
@@ -413,6 +467,7 @@ def main():
     transition(*sys.argv[1:])
     meshes(*sys.argv[1:])
     checkpoint(cpu)
+    restore_weak(*sys.argv[1:])
     series(*sys.argv[1:])
     lattice(*sys.argv[1:])
     print("CLI checks passed")
