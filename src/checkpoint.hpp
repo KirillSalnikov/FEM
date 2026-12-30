@@ -12,6 +12,9 @@ inline std::string runIdentity(const Config& c) {
     s << (c.restore ? "FEM-ML-3" : "FEM-ML-2");
     if (!c.useSymmetry) s << "-sphere";
     if (c.mesh.present()) {
+        // Removing intermediate partitions in clear segments can alter
+        // area thresholds even when the unscreened integrals are equal.
+        if (!c.mesh.convex) s << "-visibility2";
         s << "-mesh " << std::hexfloat << c.mesh.req << ' ' << c.mesh.panels.size() << ' '
           << c.domain.cosineRange << ' ' << c.domain.gammaRange << ' ' << c.domain.mirror;
         for (auto& f : c.mesh.panels) {

@@ -19,6 +19,12 @@ struct Mesh {
     using Key = std::array<long long, 3>;
     std::vector<Face> panels, screen;
     std::vector<Rim> rims;
+    // Lists of possible targets in input order. Populated only for small
+    // assemblies of convex components. The GPU filters pairs in parallel.
+    struct Neighbors {
+        std::vector<int> air, ice;
+    };
+    std::vector<Neighbors> neighbors;
     double length = 0., req = 0.;
     int components = 0, order = 1, polygonCount = 0;
     bool convex = true, horizontal = false, vertical = false;
@@ -30,6 +36,7 @@ struct Mesh {
   private:
     std::vector<Vec> vertices;
     std::vector<Polygon> polygons;
+    std::vector<int> groups;
     std::map<Key, int> ids;
     static Key quantize(Vec v) {
         return {std::llround(v.x * 1.e10), std::llround(v.y * 1.e10), std::llround(v.z * 1.e10)};
@@ -162,6 +169,7 @@ struct Mesh {
             link[i].push_back({j, a == b});
             link[j].push_back({i, a == b});
         }
+        groups.resize(polygons.size());
         std::vector<int> flip(polygons.size(), -1);
         double volume6 = 0.;
         for (int root = 0; root < int(polygons.size()); ++root) {
@@ -172,6 +180,7 @@ struct Mesh {
             double vol = 0.;
             for (size_t k = 0; k < group.size(); k++) {
                 int i = group[k];
+                groups[i] = components - 1;
                 for (auto [j, w] : link[i]) {
                     if (flip[j] < 0) {
                         flip[j] = flip[i] ^ w;
@@ -190,6 +199,57 @@ struct Mesh {
             volume6 += fabs(vol);
         }
         req = cbrt(volume6 / (8. * pi));
+    }
+    // A convex connected component is the intersection of its supporting
+    // half-spaces. Its internal segments need no visibility subtraction.
+    // Components can share vertices, so classify points by incident faces.
+    void detectSolids(const std::vector<size_t>& starts) {
+        if (components < 2) return;
+        std::vector<std::vector<int>> byComponent(components);
+        for (size_t j = 0; j < groups.size(); ++j) byComponent[groups[j]].push_back(int(j));
+        for (int c = 0; c < components; ++c) {
+            const auto& group = byComponent[c];
+            std::set<int> points;
+            for (int i : group) points.insert(polygons[i].begin(), polygons[i].end());
+            bool supported = true;
+            for (int i : group)
+                for (size_t j = starts[i]; supported && j < starts[i + 1]; ++j) {
+                    const auto& f = panels[j];
+                    for (int id : points)
+                        if (dot(vertices[id] - f.a, f.n) > 2.e-12) {
+                            supported = false;
+                            break;
+                        }
+                }
+            if (supported)
+                for (int i : group)
+                    for (size_t j = starts[i]; j < starts[i + 1]; ++j) panels[j].solid = c;
+        }
+    }
+    // For an air segment both endpoints must lie in the exterior
+    // half-space of the opposite face. An enclosing vertex box gives
+    // a conservative test even for triangular panels.
+    void prepareNeighbors() {
+        if (components < 2 || panels.size() > 1024) return;
+        for (const auto& face : panels)
+            if (face.solid < 0 || face.rim >= 0) return;
+        auto sees = [](const Face& f, const Face& g) {
+            double du = dot(g.u, f.n), dv = dot(g.v, f.n);
+            return dot(g.a - f.a, f.n) + (g.tri ? fmax(0., fmax(du, dv)) : fmax(0., du) + fmax(0., dv)) >=
+                   -2.e-10;
+        };
+        neighbors.resize(panels.size());
+        for (size_t i = 0; i < panels.size(); ++i) {
+            const auto& f = panels[i];
+            for (size_t j = 0; j < panels.size(); ++j) {
+                if (i == j) continue;
+                const auto& g = panels[j];
+                if (f.solid == g.solid)
+                    neighbors[i].ice.push_back(int(j));
+                else if (!f.hull && !g.hull && sees(f, g) && sees(g, f))
+                    neighbors[i].air.push_back(int(j));
+            }
+        }
     }
     // Check geometry and polygon incidence, not the file header. A missed
     // symmetry only increases the integration domain. Reject approximate
@@ -411,6 +471,46 @@ struct Mesh {
                      bool whole = false) {
         Mesh m;
         m.parse(path, obj);
+        return finish(std::move(m), hullShadow, whole);
+    }
+    // Six convex bullets arranged along the coordinate axes. Their points
+    // are in the centre or on a sphere of radius gap. The generator keeps
+    // the transverse orientation of each hexagon fixed in the body frame.
+    static Mesh rosette(double length, double diameter, double cap, double gap, bool hullShadow, bool whole) {
+        require(length > 0. && diameter > 0. && cap > 0. && gap >= 0. &&
+                    std::isfinite(length + diameter + cap + gap),
+                "invalid bullet dimensions");
+        // Each component stays inside its open 45-degree axial cone. The
+        // origin at zero gap may be shared, but never an edge or surface.
+        require(gap + cap > .5 * diameter, "tips too short to guarantee disjoint bullets");
+        Mesh m;
+        constexpr Vec axes[]{{0, 0, -1}, {-1, 0, 0}, {0, 0, 1}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}};
+        constexpr Vec transverse[]{{1, 0, 0}, {0, 0, -1}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 0, -1}};
+        for (int j = 0; j < 6; ++j) {
+            Vec w = axes[j], u = transverse[j], v = cross(-w, u);
+            int point = int(m.vertices.size());
+            m.vertices.push_back(w * gap);
+            for (double z : {gap + cap, gap + cap + length})
+                for (int i = 0; i < 6; ++i) {
+                    double a = i * (pi / 3.);
+                    m.vertices.push_back(w * z + (u * cos(a) + v * sin(a)) * (.5 * diameter));
+                }
+            const int a = point + 1, b = a + 6;
+            m.polygons.push_back({a, a + 1, point});
+            for (int i = 0; i < 6; ++i) {
+                int next = (i + 1) % 6;
+                m.polygons.push_back({a + next, a + i, b + i, b + next});
+            }
+            m.polygons.push_back({b, b + 5, b + 4, b + 3, b + 2, b + 1});
+            for (int i = 1; i < 6; ++i) m.polygons.push_back({a + i, a + (i + 1) % 6, point});
+        }
+        auto result = finish(std::move(m), hullShadow, whole);
+        require(result.components == 6, "degenerate bullet rosette");
+        return result;
+    }
+
+  private:
+    static Mesh finish(Mesh m, bool hullShadow, bool whole) {
         m.normalize();
         m.orient();
         m.detect();
@@ -426,8 +526,9 @@ struct Mesh {
             if (m.panels.size() - start > 1)
                 for (size_t j = start; j < m.panels.size(); ++j) m.panels[j].subdivided = true;
         }
+        starts.push_back(m.panels.size());
+        m.detectSolids(starts);
         if (whole && m.convex) {
-            starts.push_back(m.panels.size());
             std::vector<Face> combined;
             for (size_t i = 0; i < m.polygons.size(); ++i) {
                 auto f = m.panels[starts[i]];
@@ -441,8 +542,10 @@ struct Mesh {
         }
         require(m.panels.size() <= size_t(INT_MAX / 8192), "too many panels for the orientation batch");
         if (hullShadow && !m.convex) m.makeScreen();
+        m.prepareNeighbors();
         m.vertices.clear();
         m.polygons.clear();
+        m.groups.clear();
         m.ids.clear();
         return m;
     }

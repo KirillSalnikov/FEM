@@ -206,7 +206,8 @@ int run(const Config& c) {
               << ",\"theta_points\":" << c.theta.size() << ",\"averaged\":" << int(c.sweep)
               << ",\"phi_offset_deg\":" << c.phi;
     if (integration) integration->report(std::cout);
-    if (c.mu == 0.) std::cout << ",\"caps\":\"" << (c.wholeCaps ? "whole" : "split") << "\"";
+    if (!c.mesh.present() && c.mu == 0.)
+        std::cout << ",\"caps\":\"" << (c.wholeCaps ? "whole" : "split") << "\"";
     if (c.scice) {
         const auto size = Dimensions::scice(c.sizes.front(), c.lambda);
         std::cout << ",\"shape\":\"scice-column\",\"height_um\":" << size.height
@@ -214,7 +215,13 @@ int run(const Config& c) {
     }
     if (c.mesh.present()) {
         if (c.projected) std::cout << ",\"shadow\":\"" << c.shadow << "\"";
-        std::cout << ",\"shape\":\"mesh\",\"faces\":" << c.mesh.polygonCount << ",\"panels\":" << shape.count
+        if (c.rosette) {
+            std::cout << ",\"shape\":\"bullet-rosette\",\"rosette_joined\":" << (c.joined ? "true" : "false")
+                      << ",\"shaft_over_diameter\":" << c.shaft / c.armDiameter
+                      << ",\"tip_over_diameter\":" << c.tip / c.armDiameter;
+        } else
+            std::cout << ",\"shape\":\"mesh\"";
+        std::cout << ",\"faces\":" << c.mesh.polygonCount << ",\"panels\":" << shape.count
                   << ",\"merged_faces\":" << c.mesh.rims.size() << ",\"components\":" << c.mesh.components
                   << ",\"convex\":" << int(c.mesh.convex)
                   << ",\"host_fallback_batches\":" << stats.fallbackBatches

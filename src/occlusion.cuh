@@ -30,10 +30,12 @@ struct MeshSend {
     }
     EHD void visible(const Shape& model, const Mask& input, int origin, int end, Vec d, bool ice) const {
         const Face& f = model.panels[origin];
-        if (end < 0 && f.hull) {
+        if ((ice && f.solid >= 0) || (end < 0 && f.hull)) {
             emit(input);
             return;
         }
+        int dest = end < 0 ? -1 : model.panels[end].solid;
+        auto bounds = Bounds::of(f, input);
         Line maxT{};
         if (end >= 0) maxT = rayDistance(f, model.panels[end], d);
         PendingCuts stack;
@@ -46,12 +48,10 @@ struct MeshSend {
             for (; i < model.count; ++i) {
                 const Face& b = model.panels[i];
                 if (i == origin || i == end || b.hull) continue;
-                double dn = dot(b.n, d);
-                if ((ice ? dn : -dn) <= 1.e-12) continue;
+                if (b.solid >= 0 && (b.solid == f.solid || b.solid == dest)) continue;
+                if (!intersects(b, d, ice, bounds)) continue;
                 auto cut = shadowPlanes(f, b, d, end >= 0, maxT);
-                bool separate = false;
-                for (int l = 0; l < cut.n && !separate; ++l) separate = shadowClass(m, cut.h[l]) == 1;
-                if (separate) continue;
+                if (!occludes(m, cut)) continue;
                 stack.after = i + 1;
                 subtract(m, cut, stack);
                 break;
@@ -131,6 +131,8 @@ struct MaskedNext {
         for (int k = 0; k < 2; k++) {
             const Emitter& ray = event.part[k];
             if (ray.ice < 0 || (!ray.ice && g.hull)) continue;
+            int origin = model->panels[from].solid;
+            if ((origin >= 0 || g.solid >= 0) && (ray.ice != (origin == g.solid))) continue;
             Vec d = ray.wave.d;
             if (!intersects(g, d, ray.ice, event.bounds)) continue;
             Mask target;

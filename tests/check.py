@@ -46,6 +46,33 @@ def compare(lhs, rhs):
     return worst
 
 
+def rosette(*binaries):
+    shaft, diameter = 1.7503048374984227, 1.
+    tip = math.sqrt(3) * math.tan(math.radians(62)) / 4.
+    opts = ["--particle", 3, shaft, diameter]
+    fixed = ["--depth", 3, "--beta", 54, "--gamma", 9, "--phi", 3, "--theta-points", 11,
+             "--ka", 200, "--precision", "double", "--jones"]
+    for i, binary in enumerate(binaries):
+        meta, rows, out = run(binary, *opts, "--rosette-joined", *fixed)
+        require(meta["shape"] == "bullet-rosette" and meta["rosette_joined"] and
+                meta["shadow"] == "convex-hull" and meta["components"] == 6 and
+                meta["faces"] == 78, "native rosette")
+        _, _, explicit = run(binary, *opts, tip, "--rosette-joined", *fixed)
+        require(compare(out, explicit) < 1.e-9, "default tip angle")
+        meta, _, gap = run(binary, *opts, *fixed)
+        require(not meta["rosette_joined"] and compare(out, gap) > .01, "rosette gap")
+        _, _, silhouette = run(binary, *opts, "--rosette-joined", "--shadow", "silhouette", *fixed)
+        require(compare(out, silhouette) > .01, "shadow convention")
+        if i:
+            require(compare(out, reference) < 2.e-6, "CPU/GPU joined rosette")
+        else:
+            reference = out
+    for extra in [("--rosette-joined",), ("--particle",3,1,1,.4,"--rosette-joined"),
+                  ("--particle",3,1,0), (*opts,"--obj","examples/elbow.obj"),
+                  (*opts,"--mu",.2), (*opts,"--caps","whole")]:
+        run(binaries[0], *extra, *fixed, fail=True)
+
+
 def parallel_incidence(cpu):
     # Exercise the multi-lane path with an uneven final group, including
     # a shared detector, a singleton pole and the host visibility solver.
@@ -804,6 +831,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    rosette(*sys.argv[1:])
     parallel_incidence(cpu)
     pair_control(*sys.argv[1:])
     tir_orbits(*sys.argv[1:])

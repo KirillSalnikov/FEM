@@ -39,6 +39,8 @@ def mbs(args, ka, poses, keep):
             "--k-eq", str(ka)]
     if args.scice_column:
         cmd += ["--particle", "1", "1", str(args.aspect)]
+    elif args.native:
+        cmd += args.native
     else:
         cmd += ["--particle-file", args.particle_file]
     buffer = b"".join(detectors(*pair) for pair in poses)
@@ -51,6 +53,10 @@ def fem(args, ka, poses):
     fields = []
     geometry = (["--scice-column", "--caps", "whole"] if args.scice_column else
                 ["--particle-file", args.particle_file, "--shadow", args.shadow])
+    if args.native:
+        geometry = list(args.native)
+        if args.bullet_rosette:
+            geometry += ["--shadow", args.shadow]
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "matrix.csv"
         for beta, gamma in poses:
@@ -102,6 +108,11 @@ def main():
     geom = parser.add_mutually_exclusive_group(required=True)
     geom.add_argument("--particle-file", type=Path)
     geom.add_argument("--scice-column", action="store_true", help="solid ScIce column at 0.532 um")
+    geom.add_argument("--bullet-rosette", type=float, nargs="+", metavar="LENGTH",
+                      help="native six-bullet rosette, H D [CAP] in um")
+    geom.add_argument("--hollow", type=float, nargs=3, metavar=("H", "D", "MU"),
+                      help="native hollow column, relative depth MU in (0,1)")
+    parser.add_argument("--rosette-joined", action="store_true", help="join the six tips at the origin")
     parser.add_argument("--shadow", choices=["silhouette", "convex-hull"], default="convex-hull")
     parser.add_argument("--ka", type=float, nargs="+", default=[40., 200., 1000., 10000.])
     parser.add_argument("--count", type=int, default=48)
@@ -113,6 +124,21 @@ def main():
         parser.error("positive size, number of directions and depth required")
     if not all(0 <= v < np.inf for v in (args.min_flux, args.min_aperture)):
         parser.error("nonnegative finite screening thresholds required")
+    args.native = None
+    if args.rosette_joined and not args.bullet_rosette:
+        parser.error("--rosette-joined requires --bullet-rosette")
+    if args.bullet_rosette:
+        dims = args.bullet_rosette
+        if len(dims) not in (2, 3) or not all(0 < x < np.inf for x in dims):
+            parser.error("expected H D [CAP] with positive lengths")
+        args.native = ["--particle", "3", *map(str, dims)]
+        if args.rosette_joined:
+            args.native += ["--rosette-joined"]
+    if args.hollow:
+        h, d, mu = args.hollow
+        if not (0 < h < np.inf and 0 < d < np.inf and 0 < mu < 1):
+            parser.error("positive dimensions and a cavity depth in (0,1) required")
+        args.native = ["--particle", "10", str(h), str(d), str(np.rad2deg(np.arctan2(h * mu, d)))]
     poses = [angles(i, args.count) for i in range(args.count)]
     for k in args.ka:
         if args.scice_column:
@@ -120,6 +146,11 @@ def main():
                                            "--wavelength-um", ".532", "--tmatrix", "--dry-run"], text=True)
             args.aspect = json.loads(plan)["D_over_H"]
             geometry = {"shape": "scice-column", "D_over_H": args.aspect}
+        elif args.bullet_rosette:
+            geometry = {"shape": "bullet-rosette", "dimensions": args.bullet_rosette,
+                        "joined": args.rosette_joined, "shadow": args.shadow}
+        elif args.hollow:
+            geometry = {"shape": "hollow", "dimensions_mu": args.hollow}
         else:
             geometry = {"file": str(args.particle_file), "shadow": args.shadow}
         x = fem(args, k, poses)

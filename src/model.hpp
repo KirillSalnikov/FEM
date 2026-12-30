@@ -59,7 +59,7 @@ struct Rim {
 };
 struct Face {
     Vec a, u, v, n, dualU, dualV;
-    int rim = -1;
+    int rim = -1, solid = -1; // convex component in a disconnected mesh, or -1
     bool tri = false;
     bool hex = false, hull = false, subdivided = false;
     double area;

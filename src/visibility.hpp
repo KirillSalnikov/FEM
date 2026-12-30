@@ -37,6 +37,22 @@ EHD Silhouette shadowPlanes(const Face& f, const Face& blocker, Vec d, bool fini
 
     return cut;
 }
+// A blocker can miss a patch even if each of its half-planes cuts it.
+// Clip a private copy first. Discarding an artificial subdivision matters
+// once the next optical step screens small patches by area.
+EHD bool occludes(const Mask& input, const Silhouette& cut) {
+    for (int i = 0; i < cut.n; ++i)
+        if (shadowClass(input, cut.h[i]) == 1) return false;
+    Mask common;
+    common.copy_active(input);
+    for (int i = 0; i < cut.n && common.good(); ++i) {
+        auto line = cut.h[i];
+        int side = shadowClass(common, line);
+        if (side == 1) return false;
+        if (side == 2) common.crop(line);
+    }
+    return common.n > Mask::limit || common.area() > 1.e-17;
+}
 struct Visibility {
     struct Difference {
         Mask fragments[7];
@@ -68,24 +84,33 @@ struct Visibility {
     // From face 'origin', look towards 'end' or infinity (end=-1).
     // Only the first crossing of a closed surface can be visible.
     template <class Emit> void clear(const Mask& input, int origin, int end, Vec d, bool ice, Emit emit) {
-        if (mesh.convex || (end < 0 && mesh.panels[origin].hull)) {
+        if (mesh.convex || (ice && mesh.panels[origin].solid >= 0) || (end < 0 && mesh.panels[origin].hull)) {
             emit(input);
             return;
         }
         work.clear();
         pieces(work, input);
         const auto& f = mesh.panels[origin];
+        int dest = end < 0 ? -1 : mesh.panels[end].solid;
+        auto bounds = Bounds::of(f, input);
         Line maxT{};
         if (end >= 0) maxT = rayDistance(f, mesh.panels[end], d);
-        for (int i = 0; i < int(mesh.panels.size()) && !work.empty(); ++i) {
+        const auto* candidates = mesh.neighbors.empty() ? nullptr : &mesh.neighbors[origin].air;
+        int n = int(candidates ? candidates->size() : mesh.panels.size());
+        for (int id = 0; id < n && !work.empty(); ++id) {
+            const int i = candidates ? (*candidates)[id] : id;
             if (i == origin || i == end) continue;
             const Face& blocker = mesh.panels[i];
             if (blocker.hull) continue;
-            double dn = dot(blocker.n, d);
-            if ((ice ? dn : -dn) <= 1.e-12) continue;
+            if (blocker.solid >= 0 && (blocker.solid == f.solid || blocker.solid == dest)) continue;
+            if (!intersects(blocker, d, ice, bounds)) continue;
             const auto cut = shadowPlanes(f, blocker, d, end >= 0, maxT);
             next.clear();
             for (auto& m : work) {
+                if (!occludes(m, cut)) {
+                    next.emplace_back().copy_active(m);
+                    continue;
+                }
                 Difference diff;
                 subtract(m, cut, diff);
                 if (diff.n > 7) throw std::runtime_error("invalid blocker subdivision");
@@ -146,12 +171,18 @@ struct MeshTrace {
                     if (level == depth || (!ray.ice && (mesh.convex || f.hull)) || power == 0.) continue;
                     double flux = power * m.area() * f.jacobian() * (ray.ice ? index : 1.) * fabs(c);
                     if (level && (power < cutoff || flux < minFlux)) continue;
-                    for (int k = 0; k < nfaces; k++) {
+                    const auto bounds = Bounds::of(f, m);
+                    const auto* list = mesh.neighbors.empty() ? nullptr : &mesh.neighbors[from];
+                    const auto* dst = list ? (ray.ice ? &list->ice : &list->air) : nullptr;
+                    const int count = dst ? int(dst->size()) : nfaces;
+                    for (int off = 0; off < count; ++off) {
+                        const int k = dst ? (*dst)[off] : off;
                         if (from == k) continue;
                         const Face& g = mesh.panels[k];
                         if (!ray.ice && g.hull) continue;
+                        if ((f.solid >= 0 || g.solid >= 0) && (ray.ice != (f.solid == g.solid))) continue;
+                        if (!intersects(g, ray.d, ray.ice, bounds)) continue;
                         double den = dot(ray.d, g.n);
-                        if ((ray.ice ? den : -den) <= 1.e-12) continue;
                         Mask target = m;
                         push(f, g, ray.d, den, target, mesh.rims.data());
                         check_front(0, target.n > Mask::limit);

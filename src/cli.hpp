@@ -24,6 +24,8 @@ Shape and material
   --mesh-panels split|whole  retain convex input faces of up to 8 vertices with whole
   --caps auto|split|whole  tessellate or merge planar hexagonal ends
   --particle 1 H D         solid column, diameter across opposite vertices
+  --particle 3 H D [CAP]   six bullets, H = shaft, D = diameter, default 62 deg tips
+  --rosette-joined         put all tips at the origin (otherwise tips 1 um from centre before scaling)
   --particle 10 H D A      hollow column, A = atan(mu H / D) in degrees
   --diameter R --mu M      alternative D/H and relative cavity depth (0.7, 0.8)
   --k-eq X | --ka X        k times equal-volume radius, overrides physical H
@@ -93,8 +95,8 @@ Isotropic orientation integration (one size, default projected, depth 24)
 Transport and output
   --diffraction surface    equivalent currents on physical facets (default)
   --diffraction projected  escaping waves plus the projected shadow
-  --shadow MODE            silhouette (default) or convex-hull for imported
-                           meshes with projected diffraction, affects shadow only
+  --shadow MODE            projected shadow only. silhouette (default for files)
+                           or convex-hull (default for --particle 3)
   --trace-cutoff-jones R   relative squared Jones norm, also --cutoff
                            1e-10 fixed, 1e-7 averaged over orientations
   --depth auto             continue until no patches survive (default)
@@ -212,6 +214,8 @@ struct Config {
     std::vector<double> sizes, theta;
     int threads = 0, count = 1, batch = 0, seed = 373, azimuths = 1, depth = 2048;
     std::string shadow;
+    bool rosette = false, joined = false;
+    double tip = 0., shaft = 0., armDiameter = 0.;
     bool projected = false, dimensionless = false, sweep = false, automatic = true, jones = false;
 #ifdef __CUDACC__
     bool cpu = false;
@@ -297,15 +301,26 @@ struct Config {
                 scice = true;
             } else if (k == "--caps") {
                 caps = next();
+            } else if (k == "--rosette-joined") {
+                joined = true;
             } else if (k == "--particle") {
                 if (particle) throw std::invalid_argument("specify one particle");
                 particle = true;
                 int type = integer(next(), 1, 10);
-                if (type != 1 && type != 10)
-                    throw std::invalid_argument("supported particle types are 1 and 10");
+                if (type != 1 && type != 3 && type != 10)
+                    throw std::invalid_argument("supported particle types are 1, 3 and 10");
                 height = real();
                 if (height <= 0.) throw std::invalid_argument("H must be positive");
-                diameter = real() / height;
+                double D = real();
+                if (type == 3) {
+                    rosette = true;
+                    armDiameter = D;
+                    shaft = height;
+                    tip = i + 1 < argc && argv[i + 1][0] != '-' ? real()
+                                                                : D * sqrt(3.) * tan(62. * pi / 180.) * .25;
+                    continue;
+                }
+                diameter = D / height;
                 double angle = type == 10 ? real() : 0.;
                 if (angle < 0. || angle >= 90.) throw std::invalid_argument("cavity angle must be in [0,90)");
                 mu = diameter * tan(angle * pi / 180.);
@@ -498,10 +513,14 @@ struct Config {
         }
         if (!tm.source.empty() && !rebuildOption.empty())
             throw std::invalid_argument(rebuildOption + " is incompatible with --from-tmatrix");
-        if (!meshFile.empty()) {
-            if (particle || ratio || scice || caps != "auto")
+        if (joined && !rosette) throw std::invalid_argument("--rosette-joined requires --particle 3");
+        if (rosette && shadow.empty() && (!explicitModel || projected)) shadow = "convex-hull";
+        if (!meshFile.empty() || rosette) {
+            if ((!meshFile.empty() && particle) || ratio || scice || caps != "auto")
                 throw std::invalid_argument("choose just one mesh or built-in shape");
-            mesh = Mesh::load(meshFile, obj, shadow == "convex-hull", panelMode == "whole");
+            mesh = rosette ? Mesh::rosette(shaft, armDiameter, tip, joined ? 0. : 1., shadow == "convex-hull",
+                                           panelMode == "whole")
+                           : Mesh::load(meshFile, obj, shadow == "convex-hull", panelMode == "whole");
             domain = mesh.domain();
             mu = 0.;
             diameter = 1.;
@@ -512,7 +531,7 @@ struct Config {
             throw std::invalid_argument("--mesh-panels requires imported mesh");
         if (!shadow.empty() && (!mesh.present() || !projected))
             throw std::invalid_argument(
-                "--shadow requires --obj or --particle-file and projected diffraction");
+                "--shadow requires an imported mesh or rosette and projected diffraction");
         if (shadow.empty()) shadow = "silhouette";
         if (!useSymmetry) domain = Domain::sphere();
         if (scice) {

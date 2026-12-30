@@ -41,18 +41,19 @@ static void direct(const Mesh& mesh) {
     std::cout << "illuminated points " << lit << " shadow points " << blocked << '\n';
 }
 // Exercise both device algorithms in host emulation even without CUDA.
-static double compare(const Mesh& mesh) {
+static double compare(const Mesh& mesh, int count = 48, int depth = 8) {
     Shape s(1.3116, 1., 0.);
     s.attach(mesh.panels.data(), int(mesh.panels.size()), mesh.req);
     Device d(true);
     Buffer<Mode> a(d), b(d);
     Transport first, second;
     std::vector<Light> lights;
-    for (int i = 0; i < 48; i++) lights.emplace_back(acos(1. - 2. * (i + .37) / 48.), i * 2.438 + .13);
-    int m = traceMesh(mesh, s.n, lights, 8, 1.e-7, a, first, true, 0., 0.);
-    int n = mesh.convex
-                ? prism<true>(d, &s, lights.data(), int(lights.size()), 8, 1.e-7, b, second, 0., 0., s.count)
-                : occluded(d, &s, lights.data(), int(lights.size()), s.count, 8, 1.e-7, b, second, 0., 0.);
+    for (int i = 0; i < count; i++) lights.emplace_back(acos(1. - 2. * (i + .37) / count), i * 2.438 + .13);
+    int m = traceMesh(mesh, s.n, lights, depth, 1.e-7, a, first, true, 0., 0.);
+    int n =
+        mesh.convex
+            ? prism<true>(d, &s, lights.data(), int(lights.size()), depth, 1.e-7, b, second, 0., 0., s.count)
+            : occluded(d, &s, lights.data(), int(lights.size()), s.count, depth, 1.e-7, b, second, 0., 0.);
     check(n > 0 && first.lastDirect == second.lastDirect, "fallback on a small mesh");
     FarField f(d, &s, a, m, int(lights.size()), first.lastDirect, 0., true);
     FarField g(d, &s, b, n, int(lights.size()), second.lastDirect, 0., true);
@@ -78,7 +79,35 @@ int main() {
     check(fabs(volume(t) - 1.31 * .92 / 6.) < 2.e-15, "tetrahedron volume");
     check(fabs(volume(e) - .85 * (2. * .62 + .76 * (1.5 - .62))) < 2.e-14, "elbow volume");
     direct(e);
-    double err = std::max(compare(t), compare(e));
+    // Each half-space intersects the triangle, but their common area is zero.
+    // Splitting the patch would change the result of an area threshold.
+    Mask whole{};
+    whole.full(1);
+    Silhouette cut{};
+    cut.h[cut.n++] = {1., 0., -.6};
+    cut.h[cut.n++] = {0., 1., -.6};
+    check(!occludes(whole, cut), "phantom obstruction");
+    cut.h[0].c = -.1;
+    check(occludes(whole, cut), "missing obstruction");
+    double H = 1.7503048374984227, cap = .25 * sqrt(3.) * tan(62. * pi / 180.);
+    auto joined = Mesh::rosette(H, 1., cap, 0., true, false);
+    auto spaced = Mesh::rosette(H, 1., cap, 1., false, false);
+    const double vol = 6. * 3. * sqrt(3.) / 8. * (H + cap / 3.);
+    for (const auto& rose : {&joined, &spaced}) {
+        check(rose->components == 6 && rose->polygonCount == 78 && !rose->convex, "rosette connectivity");
+        check(rose->horizontal && rose->vertical && rose->order == 2, "rosette domain");
+        check(fabs(volume(*rose) - vol) < 5.e-14, "rosette volume");
+        check(rose->neighbors.size() == rose->panels.size(), "missing convex neighbours");
+        for (size_t j = 0; j < rose->panels.size(); ++j) {
+            const auto& f = rose->panels[j];
+            check(f.solid >= 0, "uncertified convex component");
+            for (int q : rose->neighbors[j].ice) check(f.solid == rose->panels[q].solid, "internal jump");
+            for (int q : rose->neighbors[j].air) check(f.solid != rose->panels[q].solid, "external self-hit");
+        }
+    }
+    check(!joined.screen.empty() && spaced.screen.empty(), "rosette screen");
+    direct(joined);
+    double err = std::max({compare(t), compare(e), compare(joined, 4, 4), compare(spaced, 4, 3)});
     std::cout << "max mesh field difference " << err << '\n';
     check(err < 1.e-11, "device subdivision versus host visibility");
 }
