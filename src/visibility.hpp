@@ -107,12 +107,11 @@ struct Visibility {
             const auto cut = shadowPlanes(f, blocker, d, end >= 0, maxT);
             next.clear();
             for (auto& m : work) {
-                if (!occludes(m, cut)) {
+                Difference diff;
+                if (!partitionShadow(m, cut, diff, false)) {
                     next.emplace_back().copy_active(m);
                     continue;
                 }
-                Difference diff;
-                subtract(m, cut, diff);
                 if (diff.n > 7) throw std::runtime_error("invalid blocker subdivision");
                 for (int j = 0; j < diff.n; ++j) pieces(next, diff.fragments[j]);
             }
@@ -161,7 +160,7 @@ struct MeshTrace {
                 const Wave& w = mode.wave;
                 if (!projected) output.push_back(mode);
                 Branch b[2];
-                int n = split(f, w.d, index, b);
+                int n = splitMesh(mesh.panels.data(), nfaces, from, w.d, index, b, !mesh.bullet.empty());
                 if (n == 1) ++stats.tir;
                 if (!level)
                     for (int j = 0; j < n; ++j) cutoff = std::max(cutoff, tau * b[j].F.sq());
@@ -199,7 +198,8 @@ struct MeshTrace {
                         if (!intersects(g, ray.d, ray.ice, bounds)) continue;
                         double den = dot(ray.d, g.n);
                         Mask target = m;
-                        push(f, g, ray.d, den, target, mesh.rims.data());
+                        meshPush(mesh.bullet.empty() ? nullptr : mesh.bullet.data(), nfaces, from, k,
+                                 mesh.panels.data(), ray.d, den, target, mesh.rims.data());
                         check_front(0, target.n > Mask::limit);
                         if (target.area() <= 1.e-17) continue;
                         visibility.clear(target, k, from, -ray.d, ray.ice, [&](const Mask& p) {

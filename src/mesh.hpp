@@ -25,6 +25,40 @@ struct Mesh {
         std::vector<int> air, ice;
     };
     std::vector<Neighbors> neighbors;
+    std::vector<BulletLink> bullet;
+    void shareBullet() {
+        require(components == 6 && panels.size() % 6 == 0 && !neighbors.empty(),
+                "invalid rosette components");
+        const int count = int(panels.size() / 6);
+        bullet.resize(count * count);
+        for (int i = 0; i < count; ++i) {
+            for (int j = 0; j < count; ++j) {
+                auto& map = bullet[count * i + j];
+                map = BulletLink::make(panels[i], panels[j]);
+                // Compare every local UV map, including the end cap. The
+                // decomposition of an imported polygon could differ under
+                // rotation, in which case reuse would be invalid.
+                for (int k = 1; k < 6; ++k) {
+                    auto& f = panels[count * k + i];
+                    auto& g = panels[count * k + j];
+                    auto test = BulletLink::make(f, g);
+                    Arm arm{k};
+                    const auto& base = panels[i];
+                    require(norm2(arm.local(f.n) - base.n) + norm2(arm.local(f.a) - base.a) +
+                                    norm2(arm.local(f.u) - base.u) + norm2(arm.local(f.v) - base.v) <
+                                1.e-22,
+                            "noncongruent bullet rotation, use --bullet-operator off");
+                    require(f.solid == g.solid && f.solid >= 0 && f.tri == panels[i].tri &&
+                                f.hex == panels[i].hex &&
+                                norm2(test.distance - map.distance) + norm2(test.u - map.u) +
+                                        norm2(test.v - map.v) <
+                                    1.e-21,
+                            "noncongruent component charts, use --bullet-operator off");
+                }
+            }
+        }
+    }
+
     double length = 0., req = 0.;
     int components = 0, order = 1, polygonCount = 0;
     bool convex = true, horizontal = false, vertical = false;
@@ -526,13 +560,31 @@ struct Mesh {
             m.polygons.push_back({b, b + 5, b + 4, b + 3, b + 2, b + 1});
             for (int i = 1; i < 6; ++i) m.polygons.push_back({a + i, a + (i + 1) % 6, point});
         }
-        auto result = finish(std::move(m), hullShadow, whole);
+        auto result = finish(std::move(m), hullShadow, whole, true);
         require(result.components == 6, "degenerate bullet rosette");
         return result;
     }
 
   private:
-    static Mesh finish(Mesh m, bool hullShadow, bool whole) {
+    bool hexagon(const Polygon& p, Face& f) const {
+        if (p.size() != 6 || !f.hull || f.solid < 0) return false;
+        Vec center{};
+        for (int id : p) center = center + vertices[id] * (1. / 6.);
+        const Vec u = (vertices[p[0]] - center) * 2., v = cross(f.n, u) * sqrt(.75);
+        Vec a = center - (u + v) * .5;
+        auto merged = facet(a, a + u, a + v, false);
+        for (int j = 0; j < 6; ++j) {
+            double angle = j * pi / 3.;
+            Vec x = center + u * (.5 * cos(angle)) + v * (sin(angle) / sqrt(3.));
+            if (norm2(x - vertices[p[j]]) > 1.e-24) return false;
+        }
+        merged.solid = f.solid;
+        merged.hex = true;
+        merged.area *= .75;
+        f = merged;
+        return true;
+    }
+    static Mesh finish(Mesh m, bool hullShadow, bool whole, bool rosette = false) {
         m.normalize();
         m.orient();
         m.detect();
@@ -550,11 +602,11 @@ struct Mesh {
         }
         starts.push_back(m.panels.size());
         m.detectSolids(starts);
-        if (whole && m.convex) {
+        if (whole && (m.convex || rosette)) {
             std::vector<Face> combined;
             for (size_t i = 0; i < m.polygons.size(); ++i) {
                 auto f = m.panels[starts[i]];
-                if (f.subdivided && m.join(m.polygons[i], f))
+                if (f.subdivided && (rosette ? m.hexagon(m.polygons[i], f) : m.join(m.polygons[i], f)))
                     combined.push_back(f);
                 else
                     combined.insert(combined.end(), m.panels.begin() + starts[i],

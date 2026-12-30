@@ -27,6 +27,7 @@ Shape and material
   --caps auto|split|whole  tessellate or merge planar hexagonal ends
   --particle 1 H D         solid column, diameter across opposite vertices
   --particle 3 H D [CAP]   six bullets, H = shaft, D = diameter, default 62 deg tips
+  --bullet-operator on|off  reuse one rotated bullet and its transport maps (off)
   --rosette-joined         put all tips at the origin (otherwise tips 1 um from centre before scaling)
   --particle 10 H D A      hollow column, A = atan(mu H / D) in degrees
   --diameter R --mu M      alternative D/H and relative cavity depth (0.7, 0.8)
@@ -114,6 +115,7 @@ Transport and output
   --diffraction projected  escaping waves plus the projected shadow
   --shadow MODE            projected shadow only. silhouette (default for files)
                            or convex-hull (default for --particle 3)
+  --trace-precision double|mixed   CUDA Fresnel and shadow signs (double)
   --trace-cutoff-jones R   relative squared Jones norm, also --cutoff
                            1e-10 fixed, 1e-7 averaged over orientations
   --depth auto             continue until no patches survive (default)
@@ -247,7 +249,8 @@ struct Config {
     std::vector<double> sizes, theta;
     int threads = 0, count = 1, batch = 0, seed = 373, azimuths = 1, depth = 2048;
     std::string shadow;
-    bool rosette = false, joined = false;
+    bool mixedTrace = false;
+    bool rosette = false, joined = false, bulletOp = false;
     double tip = 0., shaft = 0., armDiameter = 0.;
     bool projected = false, dimensionless = false, sweep = false, automatic = true, jones = false;
 #ifdef __CUDACC__
@@ -546,6 +549,16 @@ struct Config {
             } else if (k == "--mid-depth") {
                 midSet = true;
                 midDepth = integer(next(), 0, 8192);
+            } else if (k == "--trace-precision") {
+                auto p = next();
+                if (p != "double" && p != "mixed")
+                    throw std::invalid_argument("expected double or mixed tracing");
+                mixedTrace = p == "mixed";
+            } else if (k == "--bullet-operator") {
+                auto m = next();
+                if (m != "on" && m != "off")
+                    throw std::invalid_argument("expected --bullet-operator on or off");
+                bulletOp = m == "on";
             } else if (k == "--mid-flux") {
                 midSet = true;
                 midFlux = real();
@@ -587,8 +600,12 @@ struct Config {
             height = mesh.length;
             if (!explicitModel) projected = true;
         }
+        if (bulletOp) {
+            if (!rosette) throw std::invalid_argument("--bullet-operator on needs a six-bullet rosette");
+            mesh.shareBullet();
+        }
         if (!panelMode.empty() && !mesh.present())
-            throw std::invalid_argument("--mesh-panels requires imported mesh");
+            throw std::invalid_argument("--mesh-panels requires an imported mesh or rosette");
         if (!shadow.empty() && (!mesh.present() || !projected))
             throw std::invalid_argument(
                 "--shadow requires an imported mesh or rosette and projected diffraction");
@@ -747,6 +764,7 @@ struct Config {
         }
         if (precision != "auto" && precision != "mixed" && precision != "double")
             throw std::invalid_argument("expected auto, double or mixed precision");
+        if (cpu && mixedTrace && !tm.dry) throw std::invalid_argument("mixed tracing requires CUDA");
         if (cpu && precision == "mixed" && !tm.dry)
             throw std::invalid_argument("mixed precision requires CUDA");
         double kmax = *std::max_element(sizes.begin(), sizes.end()) / shape.req;

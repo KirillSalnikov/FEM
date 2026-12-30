@@ -92,7 +92,7 @@ template <bool imported> struct WalkPrism {
         const auto& w = u.wave;
         double area = m.area() * f.jacobian();
         Branch b[2];
-        int n = split(f, w.d, model->n, b);
+        int n = split(f, w.d, model->n, b, {0}, model->mixedTrace);
         if (direct)
             for (int j = 0; j < n; ++j) raiseCutoff(cutoff + u.panel / count, tau * b[j].F.sq());
         int out = direct ? 0 : 1;
@@ -170,7 +170,7 @@ struct WalkChain {
             const auto& f = model->f[from];
             double area = m.area() * f.jacobian();
             Branch b[2];
-            int n = split(f, w.d, model->n, b);
+            int n = split(f, w.d, model->n, b, {0}, model->mixedTrace);
             if (n == 2) {
                 auto& ray = b[1];
                 Jones A = ray.F * w.value;

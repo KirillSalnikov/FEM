@@ -74,6 +74,55 @@ struct Face {
                (!hex || 2. * fabs(q.x - .5) + fabs(q.y - .5) <= 1. + hit_eps);
     }
 };
+// Proper rotations from the reference bullet (-z) to the six arms.
+// All tips are related by these rotations about the body origin, even
+// for a positive gap. Signed permutations preserve the flight lengths.
+struct Arm {
+    int id;
+    EHD Vec local(Vec v) const {
+        switch (id) {
+        case 1:
+            return {-v.z, v.y, v.x};
+        case 2:
+            return {-v.x, v.y, -v.z};
+        case 3:
+            return {v.z, v.y, -v.x};
+        case 4:
+            return {-v.z, -v.x, v.y};
+        case 5:
+            return {-v.z, v.x, -v.y};
+        default:
+            return v;
+        }
+    }
+    EHD Vec global(Vec v) const {
+        switch (id) {
+        case 1:
+            return {v.z, v.y, -v.x};
+        case 2:
+            return {-v.x, v.y, -v.z};
+        case 3:
+            return {-v.z, v.y, v.x};
+        case 4:
+            return {-v.y, v.z, -v.x};
+        case 5:
+            return {v.y, -v.z, -v.x};
+        default:
+            return v;
+        }
+    }
+};
+// Rotation-invariant part of a ray transfer between two local face
+// charts. Rotating a bullet changes d in its local frame, but not these
+// nine coefficients. Plane normal and chart gradients of the receiving
+// face perform the change of frame for d at application time.
+struct BulletLink {
+    Vec distance, u, v;
+    static BulletLink make(const Face& a, const Face& b) {
+        auto linear = [&](Vec axis) { return Vec{dot(a.u, axis), dot(a.v, axis), dot(a.a - b.a, axis)}; };
+        return {-linear(b.n), linear(b.dualU), linear(b.dualV)};
+    }
+};
 struct Domain {
     double cosineRange = 1., gammaRange = pi / 6.;
     bool mirror = true;
@@ -85,12 +134,15 @@ struct Shape {
     const Face* panels = nullptr;
     const Rim* rims = nullptr;
     int count = faces;
+    bool mixedTrace = false;
+    const BulletLink* bullet = nullptr;
     const int* neighbors = nullptr;
     int pitch = 0;
     EHD const Face& facet(int i) const { return panels ? panels[i] : f[i]; }
     void attach(const Face* p, int n, double radius, const Rim* data = nullptr) {
         // A new panel array invalidates the device adjacency, in particular
         // when a host pilot attaches its own copy of a CUDA shape.
+        bullet = nullptr;
         neighbors = nullptr;
         pitch = 0;
         rims = data;

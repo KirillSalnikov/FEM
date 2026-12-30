@@ -12,6 +12,8 @@ inline void describe(std::ostream& out, const Config& c, const Plan& plan) {
         << (c.projected ? "projected" : "surface") << "\",\"depth_cap\":" << c.depth
         << ",\"auto_depth\":" << int(c.automatic) << ",\"cutoff\":" << c.tau << ",\"min_flux\":" << c.minFlux
         << ",\"min_aperture\":" << c.minAperture;
+    out << ",\"trace_precision\":\"" << (c.mixedTrace ? "mixed" : "double") << "\"";
+    if (c.rosette) out << ",\"bullet_links\":" << c.mesh.bullet.size();
     if (c.mesh.present() && c.projected) out << ",\"shadow\":\"" << c.shadow << "\"";
     if (!c.mesh.present() && c.mu == 0.) out << ",\"caps\":\"" << (c.wholeCaps ? "whole" : "split") << "\"";
     if (c.mesh.present())

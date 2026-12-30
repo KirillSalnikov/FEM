@@ -28,10 +28,20 @@ struct Mask {
         for (int i = 0; i < lo(n, limit); ++i) v[i] = src.v[i];
     }
     EHD void fullFace(const Face& f, const Rim* rims) {
+        if (f.hex) return fullHexagon();
         if (f.rim < 0) return full(f.tri);
         const Rim& b = rims[f.rim];
         n = b.count;
         for (int i = 0; i < n; ++i) v[i] = b.v[i];
+    }
+    EHD void fullHexagon() {
+        n = 6;
+        v[0] = {1., .5};
+        v[1] = {.75, 1.};
+        v[2] = {.25, 1.};
+        v[3] = {0., .5};
+        v[4] = {.25, 0.};
+        v[5] = {.75, 0.};
     }
     EHD void full(int tri) {
         n = 4 - tri;
@@ -130,15 +140,9 @@ EHD void through_opening(const Shape& s, int i, Vec d, Mask& m) {
     }
 }
 EHD void sunlight(const Shape& s, int i, Vec d, Mask& m) {
-    if (s.f[i].hex) {
-        m.n = 6;
-        m.v[0] = {1., .5};
-        m.v[1] = {.75, 1.};
-        m.v[2] = {.25, 1.};
-        m.v[3] = {0., .5};
-        m.v[4] = {.25, 0.};
-        m.v[5] = {.75, 0.};
-    } else
+    if (s.f[i].hex)
+        m.fullHexagon();
+    else
         m.full(s.f[i].tri);
     through_opening(s, i, d, m);
 }
@@ -152,6 +156,13 @@ struct Projection {
         auto q = g.project(off);
         x = {dot(du, g.dualU), dot(dv, g.dualU), q.x};
         y = {dot(du, g.dualV), dot(dv, g.dualV), q.y};
+    }
+    EHD Projection(const BulletLink& link, const Face& g, Vec d, double dn) {
+        auto q = link.distance * (1. / dn);
+        const Vec a = link.u + q * dot(d, g.dualU), b = link.v + q * dot(d, g.dualV);
+        t = {q.x, q.y, q.z};
+        x = {a.x, a.y, a.z};
+        y = {b.x, b.y, b.z};
     }
     EHD void polygon(Mask& m, const Rim& rim) const {
         for (int i = 0, j = rim.count - 1; i < rim.count && m.good(); j = i++) {
@@ -178,8 +189,7 @@ struct Projection {
             }
     }
 };
-EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m, const Rim* rims = nullptr) {
-    Projection h(f, g, d, dn);
+EHD void projectMask(const Projection& h, const Face& g, Mask& m, const Rim* rims) {
     const Line one{0., 0., 1.};
     m.crop(h.t);
     if (g.rim >= 0)
@@ -197,6 +207,23 @@ EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m, const Rim
         }
     }
     h.project(m);
+}
+EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m, const Rim* rims = nullptr) {
+    projectMask(Projection(f, g, d, dn), g, m, rims);
+}
+// Outside the bullet the same direction can intersect another arm.
+// Leave both those transitions and the entrance/exit visibility tests
+// in the common frame of the whole rosette.
+EHD void meshPush(const BulletLink* op, int size, int i, int j, const Face* panels, Vec d, double dn, Mask& m,
+                  const Rim* rims = nullptr) {
+    auto& f = panels[i];
+    auto& g = panels[j];
+    if (op && f.solid == g.solid) {
+        const int stride = size / 6;
+        const auto& link = op[(i % stride) * stride + j % stride];
+        projectMask(Projection(link, g, d, dn), g, m, rims);
+    } else
+        push(f, g, d, dn, m, rims);
 }
 // The two removed volumes are convex pyramids. A projected edge is
 // part of the silhouette iff the two adjacent normals straddle d.
@@ -237,6 +264,82 @@ EHD int shadowClass(const Mask& m, Line h) {
         neg |= r < -eps;
     }
     return neg ? (pos ? 2 : 1) : 0;
+}
+// Fast signs are used only outside the error strip. Intersections and
+// the treatment of shared edges remain those of the FP64 calculation.
+EHD int classifyShadow(const Mask& m, Line h, bool mixed) {
+    if (mixed) {
+        const float a = float(h.a), b = float(h.b), c = float(h.c);
+        const float margin = 4.e-6f * (fabsf(a) + fabsf(b) + fabsf(c)) + 1.e-30f;
+        bool pos = false, neg = false, ambiguous = false;
+        for (int i = 0; i < m.n; i++) {
+            float x = float(m.v[i].x), y = float(m.v[i].y);
+            float r = a * x + b * y + c;
+            pos |= r > margin;
+            neg |= r < -margin;
+            ambiguous |= !(fabsf(r) > margin && fabsf(x) < 2.f && fabsf(y) < 2.f);
+        }
+        if (!ambiguous) return neg ? (pos ? 2 : 1) : 0;
+    }
+    return shadowClass(m, h);
+}
+// A cut crossing the patch is needed on both sides. Compute each
+// intersection once. Use the same endpoint convention as Mask::crop.
+EHD void divideMask(Mask& inside, Mask& outside, Line line) {
+    Mask rem;
+    rem.n = outside.n = 0;
+    UV q = inside.v[inside.n - 1];
+    double a = line(q);
+    for (int i = 0; i < inside.n; i++) {
+        UV p = inside.v[i];
+        double b = line(p);
+        if ((a < 0. && b > 0.) || (a > 0. && b < 0.)) {
+            UV x = cut(q, p, a, b);
+            rem.append(x);
+            outside.append(x);
+        }
+        if (b >= 0.) rem.append(p);
+        if (b <= 0.) outside.append(p);
+        a = b;
+        q = p;
+    }
+    if (rem.n > 1 && rem.n <= Mask::limit && Mask::coincident(rem.v[0], rem.v[rem.n - 1])) --rem.n;
+    if (outside.n > 1 && outside.n <= Mask::limit && Mask::coincident(outside.v[0], outside.v[outside.n - 1]))
+        --outside.n;
+    inside.copy_active(rem);
+}
+// Commit fragments only when the common area is positive. Touching a
+// corner must not repartition a patch before flux screening.
+template <class Sink>
+EHD bool partitionShadow(const Mask& input, const Silhouette& cut, Sink& dst, bool mixed) {
+    unsigned crosses = 0;
+    for (int i = 0; i < cut.n; ++i) {
+        int cls = classifyShadow(input, cut.h[i], mixed);
+        if (cls == 1) return false;
+        if (cls == 2) crosses |= 1u << i;
+    }
+    if (!crosses) return input.area() > 1.e-17;
+    Mask common;
+    common.copy_active(input);
+    bool changed = false;
+    for (int i = 0; i < cut.n && common.good(); ++i) {
+        if (!(crosses & (1u << i))) continue;
+        Line h = cut.h[i];
+        if (changed) {
+            int cls = classifyShadow(common, h, mixed);
+            if (cls == 1) return false;
+            if (cls == 0) continue;
+        }
+        Mask part;
+        divideMask(common, part, h);
+        changed = true;
+        if (part.n > Mask::limit || part.area() > 1.e-17) dst(part);
+    }
+    if (common.n > Mask::limit) {
+        dst(common);
+        return true;
+    }
+    return common.area() > 1.e-17;
 }
 // Difference of convex masks. Do not cut a mask into pieces if a single
 // separating line suffices. Emitted masks are disjoint up to boundaries.

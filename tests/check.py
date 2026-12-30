@@ -61,13 +61,25 @@ def rosette(*binaries):
         require(compare(out, explicit) < 1.e-9, "default tip angle")
         meta, _, gap = run(binary, *opts, *fixed)
         require(not meta["rosette_joined"] and compare(out, gap) > .01, "rosette gap")
+        for join, ref in [([], gap), (["--rosette-joined"], out)]:
+            for mode, links in [("split", 256), ("whole", 169)]:
+                common = [*opts, *join, *fixed, "--bullet-operator", "on", "--mesh-panels", mode]
+                shared, _, values = run(binary, *common)
+                require(shared["bullet_links"] == links and shared["trace_precision"] == "double" and
+                        compare(values, ref) < 3.e-6, "local bullet transfer or whole cap")
+                if i:
+                    info, _, mixed = run(binary, *common, "--trace-precision", "mixed")
+                    require(info["trace_precision"] == "mixed" and compare(mixed, values) < 2.e-5,
+                            "protected mixed trace")
         _, _, silhouette = run(binary, *opts, "--rosette-joined", "--shadow", "silhouette", *fixed)
         require(compare(out, silhouette) > .01, "shadow convention")
         if i:
             require(compare(out, reference) < 2.e-6, "CPU/GPU joined rosette")
         else:
             reference = out
-    for extra in [("--rosette-joined",), ("--particle",3,1,1,.4,"--rosette-joined"),
+    run(binaries[0], *opts, *fixed, "--trace-precision", "mixed", fail=True)
+    for extra in [("--bullet-operator","on"), ("--bullet-operator","yes"), ("--trace-precision","auto"),
+                  ("--rosette-joined",), ("--particle",3,1,1,.4,"--rosette-joined"),
                   ("--particle",3,1,0), (*opts,"--obj","examples/elbow.obj"),
                   (*opts,"--mu",.2), (*opts,"--caps","whole")]:
         run(binaries[0], *extra, *fixed, fail=True)

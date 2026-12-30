@@ -152,7 +152,7 @@ struct Prepare {
         int panel = u.panel % faces;
         const Face& f = model->f[panel];
         Branch b[2];
-        int n = split(f, u.wave.d, model->n, b);
+        int n = split(f, u.wave.d, model->n, b, {0}, model->mixedTrace);
         if (n == 1) add(&stats->tir);
         // The first step is uncut. All subsequent launches see the
         // complete reduction without a separate illumination pass.

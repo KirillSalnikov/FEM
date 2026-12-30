@@ -165,6 +165,7 @@ int run(const Config& c) {
     if (!c.multilevel()) batch = std::min(batch, c.count);
     Output out(c);
     Buffer<Shape> body(d, 1);
+    Buffer<BulletLink> shared(d, c.mesh.bullet.size());
     Buffer<int> neighbors(d);
     Buffer<Rim> rims(d, c.mesh.rims.size());
     Buffer<Face> panels(d, c.mesh.panels.size() + c.mesh.screen.size());
@@ -180,6 +181,10 @@ int run(const Config& c) {
         }
         if (!c.mesh.rims.empty()) rims.set(c.mesh.rims.data());
         shape.attach(panels.p, int(c.mesh.panels.size()), c.mesh.req, rims.p);
+        if (!c.mesh.bullet.empty()) {
+            shared.set(c.mesh.bullet.data());
+            shape.bullet = shared.p;
+        }
         if (!d.cpu && !c.mesh.neighbors.empty()) {
             auto flat = c.mesh.packedNeighbors();
             shape.pitch = c.mesh.transferFan() + 2;
@@ -188,6 +193,7 @@ int run(const Config& c) {
             shape.neighbors = neighbors.p;
         }
     }
+    shape.mixedTrace = c.mixedTrace;
     body.set(&shape);
     if (c.tm.enabled) {
         if (c.mixed) return tm::solve<float>(c, d, shape.req, body.p, out, start);
@@ -215,6 +221,8 @@ int run(const Config& c) {
               << ",\"theta_points\":" << c.theta.size() << ",\"averaged\":" << int(c.sweep)
               << ",\"phi_offset_deg\":" << c.phi;
     if (integration) integration->report(std::cout);
+    std::cout << ",\"trace_precision\":\"" << (c.mixedTrace ? "mixed" : "double") << "\"";
+    if (c.rosette) std::cout << ",\"bullet_links\":" << c.mesh.bullet.size();
     if (!c.mesh.present() && c.mu == 0.)
         std::cout << ",\"caps\":\"" << (c.wholeCaps ? "whole" : "split") << "\"";
     if (c.scice) {
@@ -231,8 +239,10 @@ int run(const Config& c) {
         } else
             std::cout << ",\"shape\":\"mesh\"";
         std::cout << ",\"faces\":" << c.mesh.polygonCount << ",\"panels\":" << shape.count
-                  << ",\"merged_faces\":" << c.mesh.rims.size() << ",\"components\":" << c.mesh.components
-                  << ",\"convex\":" << int(c.mesh.convex)
+                  << ",\"merged_faces\":"
+                  << (c.mesh.rims.size() + std::count_if(c.mesh.panels.begin(), c.mesh.panels.end(),
+                                                         [](const Face& f) { return f.hex; }))
+                  << ",\"components\":" << c.mesh.components << ",\"convex\":" << int(c.mesh.convex)
                   << ",\"host_fallback_batches\":" << stats.fallbackBatches
                   << ",\"unit_um\":" << c.sizes.front() * c.lambda / (2. * pi * shape.req)
                   << ",\"mesh_transport\":\""

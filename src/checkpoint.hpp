@@ -15,6 +15,7 @@ inline std::string runIdentity(const Config& c) {
         // Removing intermediate partitions in clear segments can alter
         // area thresholds even when the unscreened integrals are equal.
         if (!c.mesh.convex) s << "-visibility2";
+        if (c.bulletOp) s << "-bullet1";
         s << "-mesh " << std::hexfloat << c.mesh.req << ' ' << c.mesh.panels.size() << ' '
           << c.domain.cosineRange << ' ' << c.domain.gammaRange << ' ' << c.domain.mirror;
         for (auto& f : c.mesh.panels) {
@@ -28,6 +29,7 @@ inline std::string runIdentity(const Config& c) {
             if (c.mirrorControl) s << ' ' << f.hull << ' ' << f.subdivided;
         }
     }
+    if (c.mixedTrace) s << "-mt1";
     if (c.shadow == "convex-hull") s << "-h";
     if (c.owen) s << "-owen";
     if (c.extendedLattice) s << "-e";

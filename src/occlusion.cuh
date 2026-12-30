@@ -54,9 +54,13 @@ struct MeshSend {
                 if (b.solid >= 0 && (b.solid == f.solid || b.solid == dest)) continue;
                 if (!intersects(b, d, ice, bounds)) continue;
                 auto cut = shadowPlanes(f, b, d, end >= 0, maxT);
-                if (!occludes(m, cut)) continue;
+                const int saved = stack.n;
                 stack.after = i + 1;
-                subtract(m, cut, stack);
+                if (!partitionShadow(m, cut, stack, model.mixedTrace)) {
+                    stack.n = saved;
+                    stack.failed = false;
+                    continue;
+                }
                 break;
             }
             if (i == count) emit(m);
@@ -74,7 +78,7 @@ struct MaskedSun {
         const Light& l = lights[i / model->count];
         if (dot(l.d, f.n) >= -1.e-12) return;
         Mask m;
-        m.full(f.tri);
+        m.fullFace(f, model->rims);
         MeshSend src{direct, i, {l.d, 0., incident(l)}, 0.};
         src.visible(*model, m, face, -1, -l.d, false);
     }
@@ -96,7 +100,8 @@ struct MeshInterface {
         auto& dst = splitOut[i];
         dst.part[0].ice = dst.part[1].ice = -1;
         Branch b[2];
-        int n = split(f, m.wave.d, model->n, b);
+        int n = splitMesh(model->panels, model->count, from, m.wave.d, model->n, b, model->bullet,
+                          model->mixedTrace);
         if (n == 1) add(&exits.stats->tir);
         if (!last) dst.bounds = Bounds::of(f, m.support);
         const double area = m.support.area() * f.jacobian();
@@ -169,7 +174,8 @@ template <bool Ice> struct TransferFaces {
             auto d = ray.wave.d;
             Mask target;
             target.copy_active(m.support);
-            push(model->panels[from], g, d, dot(g.n, d), target);
+            meshPush(model->bullet, model->count, from, to, model->panels, d, dot(g.n, d), target,
+                     model->rims);
             if (target.n > Mask::limit) {
                 add(&next.stats->overflow);
                 continue;
@@ -210,7 +216,8 @@ struct MaskedNext {
             if (!intersects(g, d, ray.ice, event.bounds)) continue;
             Mask target;
             target.copy_active(m.support);
-            push(model->panels[from], g, d, dot(g.n, d), target);
+            meshPush(model->bullet, model->count, from, to, model->panels, d, dot(g.n, d), target,
+                     model->rims);
             if (target.n > Mask::limit) {
                 add(&next.stats->overflow);
                 continue;
