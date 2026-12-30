@@ -124,7 +124,16 @@ EHD void through_opening(const Shape& s, int i, Vec d, Mask& m) {
     }
 }
 EHD void sunlight(const Shape& s, int i, Vec d, Mask& m) {
-    m.full(s.f[i].tri);
+    if (s.f[i].hex) {
+        m.n = 6;
+        m.v[0] = {1., .5};
+        m.v[1] = {.75, 1.};
+        m.v[2] = {.25, 1.};
+        m.v[3] = {0., .5};
+        m.v[4] = {.25, 0.};
+        m.v[5] = {.75, 0.};
+    } else
+        m.full(s.f[i].tri);
     through_opening(s, i, d, m);
 }
 // Orthographic projection and target aperture. Projection is applied
@@ -137,13 +146,24 @@ EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m) {
     Line y{dot(du, g.dualV), dot(dv, g.dualV), q.y};
     const Line one{0., 0., 1.};
     m.crop(t);
-    m.crop(x);
-    m.crop(y);
-    if (g.tri)
-        m.crop(one - x - y);
-    else {
-        m.crop(one - x);
+    if (g.hex) {
+        // |2x - 1| + |y - 1/2| <= 1 and 0 <= y <= 1.
+        m.crop(y);
         m.crop(one - y);
+        Line x2{2. * x.a, 2. * x.b, 2. * x.c};
+        m.crop(Line{0., 0., 2.5} - x2 - y);
+        m.crop(x2 - (-y) - Line{0., 0., .5});
+        m.crop(Line{0., 0., 1.5} - x2 - (-y));
+        m.crop(x2 - y - Line{0., 0., -.5});
+    } else {
+        m.crop(x);
+        m.crop(y);
+        if (g.tri)
+            m.crop(one - x - y);
+        else {
+            m.crop(one - x);
+            m.crop(one - y);
+        }
     }
     if (m.good())
         for (int k = 0; k < m.n; ++k) {

@@ -147,7 +147,7 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
 int run(const Config& c) {
     auto start = Clock::now();
     if (c.threads) omp_set_num_threads(c.threads);
-    Shape shape(c.n, c.diameter, c.mu);
+    Shape shape(c.n, c.diameter, c.mu, c.wholeCaps);
     Device d(c.cpu);
     int batch = c.batch ? c.batch : (c.cpu ? 1 : int(std::clamp<size_t>(d.budget / (32u << 20), 1, 128)));
     if (!c.multilevel()) batch = std::min(batch, c.count);
@@ -175,6 +175,12 @@ int run(const Config& c) {
               << ",\"theta_points\":" << c.theta.size() << ",\"averaged\":" << int(c.sweep)
               << ",\"phi_offset_deg\":" << c.phi;
     if (integration) integration->report(std::cout);
+    if (c.mu == 0.) std::cout << ",\"caps\":\"" << (c.wholeCaps ? "whole" : "split") << "\"";
+    if (c.scice) {
+        const auto size = Dimensions::scice(c.sizes.front(), c.lambda);
+        std::cout << ",\"shape\":\"scice-column\",\"height_um\":" << size.height
+                  << ",\"diameter_um\":" << size.diameter;
+    }
     if (shape.n == 1.) std::cout << ",\"transparent\":true";
     if (c.sweep)
         std::cout << ",\"seed\":" << c.seed;

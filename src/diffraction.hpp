@@ -86,7 +86,7 @@ EHD Source source(const Shape& s, int face, const Mask& m, Vec d, Jones a, doubl
     double ni = dot(d, f.n) > 0. ? s.n : 1.;
     Branch b[2];
     int count = split(f, d, s.n, b);
-    double jac = f.area * (1. + f.tri) * (signed_area(m) < 0. ? -1. : 1.);
+    double jac = f.jacobian() * (signed_area(m) < 0. ? -1. : 1.);
     Source r{{}, d * ni, delay, jac, face, id};
     if (count) {
         r.current.add(f.n, d, ni, a);

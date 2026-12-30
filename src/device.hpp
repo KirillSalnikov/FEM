@@ -46,7 +46,7 @@ struct Device {
             if (supported) {
                 cudaMemPool_t handle;
                 CUDA_OK(cudaDeviceGetDefaultMemPool(&handle, id));
-                uint64_t limit = std::min<size_t>(budget / 4, size_t(2) << 30);
+                uint64_t limit = std::min<size_t>(budget / 2, size_t(6) << 30);
                 CUDA_OK(cudaMemPoolSetAttribute(handle, cudaMemPoolAttrReleaseThreshold, &limit));
                 pool = true;
             }

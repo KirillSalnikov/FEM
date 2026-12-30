@@ -46,12 +46,15 @@ struct UV {
 struct Face {
     Vec a, u, v, n, dualU, dualV;
     int tri;
+    bool hex = false;
     double area;
+    EHD double jacobian() const { return area * (hex ? 4. / 3. : 1. + tri); }
     EHD Vec point(double x, double y) const { return a + u * x + v * y; }
     EHD UV project(Vec x) const { return {dot(x - a, dualU), dot(x - a, dualV)}; }
     EHD bool inside(UV q) const {
         return q.x >= -hit_eps && q.y >= -hit_eps && q.x <= 1. + hit_eps && q.y <= 1. + hit_eps &&
-               (!tri || q.x + q.y <= 1. + hit_eps);
+               (!tri || q.x + q.y <= 1. + hit_eps) &&
+               (!hex || 2. * fabs(q.x - .5) + fabs(q.y - .5) <= 1. + hit_eps);
     }
 };
 struct Shape {
@@ -76,9 +79,9 @@ struct Shape {
         if (g >= 0 && point) *point = x + d * best;
         return g;
     }
-    Shape(double index, double diameter, double mu) : n(index), mu(mu) {
-        if (!(n >= 1. && n <= 4. && diameter >= .1 && diameter <= 4. && mu >= 0. && mu < 1.))
-            throw std::invalid_argument("expected 1 <= n <= 4, 0.1 <= D/H <= 4, 0 <= mu < 1");
+    Shape(double index, double diameter, double mu, bool merge = false) : n(index), mu(mu) {
+        if (!(n >= 1. && n <= 4. && diameter >= .05 && diameter <= 4. && mu >= 0. && mu < 1.))
+            throw std::invalid_argument("expected 1 <= n <= 4, 0.05 <= D/H <= 4, 0 <= mu < 1");
         double r = diameter * .5, vol = 1.5 * sqrt(3.) * r * r * (1. - mu / 3.);
         req = cbrt(3. * vol / (4. * pi)); // equal-volume radius divided by H
         auto vertex = [r](int k, int side) {
@@ -102,6 +105,33 @@ struct Shape {
         for (int i = 0; i < 6; ++i) add(6 + i, vertex(i + 1, 1), vertex(i, 1), vertex(i + 1, -1), false);
         for (int i = 0; i < 6; ++i)
             add(12 + i, vertex(1 - i, -1), vertex(-i, -1), {0, 0, -(1. - mu) * .5}, true);
+        // For a solid column a single 6-gon is equivalent to the original
+        // six triangular facets before any per-patch screening. Keep the
+        // existing panel numbers. Unused slots have zero normals.
+        if (mu == 0. && merge) {
+            for (int cap : {0, 12}) {
+                int sign = cap == 0 ? 1 : -1;
+                double b = .5 * sign * sqrt(3.) * r, z = .5 * sign;
+                add(cap, {-r, -b, z}, {r, -b, z}, {-r, b, z}, false);
+                f[cap].hex = true;
+                f[cap].area *= .75;
+                for (int j = 1; j < 6; ++j) f[cap + j] = {};
+            }
+        }
+    }
+};
+// Column law in eq. (1) of Konoshonkin et al., doi:10.1029/2025GL117090.
+// Both the height and diameter are in micrometres. In the small overlap at
+// the tabulated break choose the short branch when its height is < 100 um.
+struct Dimensions {
+    double height, diameter;
+    static Dimensions scice(double ka, double wavelength) {
+        const double a = ka * wavelength / (2. * pi);
+        const double q = 4. * pi * a * a * a / 3. / (3. * sqrt(3.) / 8.);
+        const double h0 = cbrt(q / (.7 * .7));
+        if (h0 < 100.) return {h0, .7 * h0};
+        const double h = sqrt(q) / 6.96;
+        return {h, 6.96 * sqrt(h)};
     }
 };
 struct Frame {

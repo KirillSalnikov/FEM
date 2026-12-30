@@ -92,6 +92,20 @@ def lattice(cpu, gpu=None):
             for precision, tol in [("double", 2e-8), ("mixed", .0003)]:
                 _, b, _ = run(gpu, *opts, "--fast", "--precision", precision, "--batch", 11)
                 require(compare(a, b) < tol, "lattice CPU/CUDA " + precision)
+        solid = ["--scice-column", "--ka", 1000, "--depth", 12, "--mid-depth", 7,
+                 "--orientation-plan", path, "--precision", "double", "--fast"]
+        meta, a, _ = run(cpu, *solid, "--batch", 4)
+        require(meta["sampling"]=="prism" and meta["mu"]==0 and
+                abs(meta["height_um"] - 284.2737531813)<1e-8, "wrong column dimensions")
+        if gpu:
+            _, b, _ = run(gpu, *solid, "--batch", 13)
+            require(compare(a, b) < 2e-8, "prism streaming versus CPU")
+        for model in ["surface", "projected"]:
+            solid = ["--scice-column", "--ka", 10000, "--depth", 10, "--beta", 36.5,
+                     "--gamma", 7.3, "--theta-points", 37, "--diffraction", model, "--jones"]
+            _, _, a = run(cpu, *solid, "--caps", "split")
+            _, _, b = run(cpu, *solid, "--caps", "whole")
+            require(compare(a, b) < 1e-7, "merging the cap changed diffraction")
         for bad in ["0,6,2,4", "0,4,8,4", "0,4,2,3", "0,4,2,4\n0,8,2,4", "0,,8,4"]:
             path.write_text(header + "\n" + bad + "\n")
             run(cpu, *opts, fail=True)
@@ -111,12 +125,45 @@ def lattice(cpu, gpu=None):
         require(not any(x for row in zero for x in row[2:]), "transparent medium")
 
 
+def checkpoint(cpu):
+    with tempfile.TemporaryDirectory() as work:
+        d=Path(work)
+        path=d/"prefix.fem"
+        args=[cpu,"--scice-column","--ka","1000","--fullauto","--fast","--depth","6",
+              "--mid-depth","5","--phi-points","4","--theta-range","73","73","--rtol","1e-8"]
+        def attempt(tag, cap, status, *extra):
+            out=d/(tag+".csv")
+            p=subprocess.run([*args, "--max-orientations", str(cap), "--output", str(out), *map(str,extra)],
+                             text=True, capture_output=True)
+            require(p.returncode==status, tag+" unexpected checkpoint status "+str(p.returncode)+" "+p.stderr)
+            if status in (0,3):
+                return table(out),json.loads(p.stdout)
+            require(not out.exists(), "wrote invalid checkpoint result")
+        orig,m=attempt("first",16,3,"--checkpoint",path)
+        replay,n=attempt("replay",16,3,"--resume",path)
+        require(n["traced"]==0 and n["previous_traced"]==m["traced"], "repeated finished incidences")
+        require(compare(orig,replay)<1.e-13,"checkpoint changed average")
+        attempt("overwrite",16,1,"--checkpoint",path)
+        attempt("mismatch",16,1,"--resume",path,"--seed",33)
+        grown,g=attempt("grown",32,3,"--resume",path)
+        straight,h=attempt("straight",32,3)
+        require(g["traced"]>0 and compare(grown,straight)<1.e-11,"resuming with larger cap")
+        data=bytearray(path.read_bytes())
+        data[-24]^=1
+        path.write_bytes(data)
+        attempt("damaged",32,1,"--resume",path)
+        path.write_bytes(data[:len(data)//2])
+        attempt("truncated",32,1,"--resume",path)
+
+
 def main():
     cpu = sys.argv[1]
     for binary in sys.argv[1:]:
         for method in ["surface", "projected"]:
             slab(binary, method)
-    for args in [("--fullauto", "--orientations", 4), ("--fullauto", "--max-orientations", 15),
+    for args in [("--scice-column", "--mu", 0), ("--scice-column", "--ka-list", "1000,2000"),
+                 ("--fullauto", "--sampling", "prism"), ("--fullauto", "--mid-depth", 7),
+                 ("--caps", "whole"), ("--caps", "unknown"), ("--fullauto", "--orientations", 4), ("--fullauto", "--max-orientations", 15),
                  ("--fullauto", "--rtol", 0.), ("--fullauto", "--ka-list", "7,8"),
                  ("--rtol", .01), ("--precision", "float"), ("--fullauto", "--phi-points", 3),
                  ("--max-depth", 1), ("--mu", 1), ("--ri", 1.3, .01),
@@ -170,6 +217,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    checkpoint(cpu)
     lattice(*sys.argv[1:])
     print("CLI checks passed")
 

@@ -1,0 +1,131 @@
+#pragma once
+#include "cli.hpp"
+#include "lattice.hpp"
+#include <iomanip>
+
+namespace eik {
+// Checkpoints contain only sums of Mueller elements over dyadic prefixes.
+// No per-ray geometry is serialized. Use native doubles and an explicit
+// schema tag. Refuse changes that would alter any individual quadrature node.
+inline std::string runIdentity(const Config& c) {
+    std::ostringstream s;
+    s << "FEM-ML-2 " << std::hexfloat << c.n << ' ' << c.mu << ' ' << c.diameter << ' ' << c.sizes.front()
+      << ' ' << c.lambda << ' ' << c.dimensionless << ' ' << c.wholeCaps << ' ' << c.projected << ' '
+      << c.seed << ' ' << c.azimuths << ' ' << c.mbsLattice << ' ' << c.focus << ' ' << c.prismFocus << ' '
+      << c.three << ' ' << c.automatic << ' ' << c.lowDepth << ' ' << c.midDepth << ' ' << c.depth << ' '
+      << c.tau << ' ' << c.coarseFlux << ' ' << c.coarseAperture << ' ' << c.midFlux << ' ' << c.midAperture
+      << ' ' << c.minFlux << ' ' << c.minAperture << ' ' << c.mixed << ' ' << c.cpu << ' ' << c.theta.size();
+    for (double a : c.theta) s << ' ' << a;
+    s << '\n';
+    return s.str();
+}
+
+class StateFile {
+    std::fstream f;
+    uint64_t checksum = 14695981039346656037ull;
+    void update(const char* x, size_t n) {
+        for (size_t j = 0; j < n; ++j) {
+            checksum ^= static_cast<unsigned char>(x[j]);
+            checksum *= 1099511628211ull;
+        }
+    }
+
+  public:
+    StateFile(const std::filesystem::path& path, bool write, const Config& c) {
+        f.exceptions(std::ios_base::badbit | std::ios_base::failbit);
+        f.open(path, std::ios::binary | (write ? std::ios::out | std::ios::trunc : std::ios::in));
+        const auto key = runIdentity(c);
+        if (write)
+            f.write(key.data(), key.size());
+        else {
+            std::string actual(key.size(), ' ');
+            f.read(actual.data(), actual.size());
+            if (key != actual)
+                throw std::runtime_error("checkpoint does not match the optical model, sampling, or grid");
+        }
+    }
+    template <typename T> void put(const T& value) {
+        static_assert(std::is_trivially_copyable<T>::value);
+        auto p = reinterpret_cast<const char*>(&value);
+        update(p, sizeof(T));
+        f.write(p, sizeof(T));
+    }
+    template <typename T> T get() {
+        static_assert(std::is_trivially_copyable<T>::value);
+        T v;
+        auto p = reinterpret_cast<char*>(&v);
+        f.read(p, sizeof(T));
+        update(p, sizeof(T));
+        return v;
+    }
+    void close(bool writing) {
+        if (writing)
+            f.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+        else {
+            uint64_t expected;
+            f.read(reinterpret_cast<char*>(&expected), sizeof(expected));
+            if (checksum != expected || f.peek() != std::char_traits<char>::eof())
+                throw std::runtime_error("damaged orientation checkpoint");
+        }
+        f.close();
+    }
+};
+
+inline void saveState(const Config& c, const std::vector<Record>& rows, const std::vector<bool>& active,
+                      long long traced, long long atLimit, double elapsed) {
+    auto temp = c.state;
+    temp += ".writing";
+    if (!c.state.parent_path().empty()) std::filesystem::create_directories(c.state.parent_path());
+    StateFile f(temp, true, c);
+    f.put(c.maxSamples);
+    f.put(c.target);
+    f.put(traced);
+    f.put(atLimit);
+    f.put(elapsed);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        f.put(uint8_t(active[i]));
+        for (const auto& level : rows[i].prefix) {
+            f.put(int(level.size()));
+            for (const auto& [n, values] : level) {
+                f.put(n);
+                f.put(values);
+            }
+        }
+    }
+    f.close(true);
+    std::filesystem::rename(temp, c.state);
+}
+inline void readState(const Config& c, std::vector<Record>& rows, std::vector<bool>& active,
+                      std::vector<Counts>& target, long long& traced, long long& atLimit, double& elapsed) {
+    StateFile f(c.state, false, c);
+    const int cap = f.get<int>();
+    const double rtol = f.get<double>();
+    traced = f.get<long long>();
+    atLimit = f.get<long long>();
+    elapsed = f.get<double>();
+    const bool reconsider = cap != c.maxSamples || rtol != c.target;
+    for (size_t j = 0; j < rows.size(); ++j) {
+        auto& row = rows[j];
+        active[j] = (f.get<uint8_t>() != 0) || reconsider;
+        for (int id = 0; id < 3; ++id) {
+            const int size = f.get<int>();
+            if (size < 0 || size > 27 || ((size == 0) != (id == 1 && !c.three)))
+                throw std::runtime_error("invalid level count in checkpoint");
+            int prev = 0;
+            for (int i = 0; i < size; ++i) {
+                const int n = f.get<int>();
+                if (!powerOfTwo(n) || n <= 0 || n > c.maxSamples || (i && n != 2 * prev))
+                    throw std::runtime_error(
+                        "invalid prefix or insufficient --max-orientations for checkpoint");
+                row.prefix[id].emplace(n, f.get<Replicas>());
+                prev = n;
+            }
+        }
+        target[j] = {row.count(0), row.count(2), row.count(1)};
+        if (!row.prefix[0].count(row.count(c.three ? 1 : 2)) ||
+            (c.three && !row.prefix[1].count(row.count(2))))
+            throw std::runtime_error("unpaired correction in checkpoint");
+    }
+    f.close(false);
+}
+} // namespace eik

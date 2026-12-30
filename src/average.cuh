@@ -1,5 +1,6 @@
 #pragma once
 #include "far_field.cuh"
+#include "azimuth.hpp"
 
 namespace eik {
 struct Rotation {
@@ -22,6 +23,8 @@ struct Detectors {
     const double2* phi;
     int width, nphi;
     Detector* det;
+    AzimuthProposal proposal;
+    double* wt;
     EHD void operator()(int i) const {
         int face = i / width, j = (i % width) / nphi, p = i % nphi;
         auto& a = rotations[face];
@@ -29,6 +32,7 @@ struct Detectors {
         auto& b = views[j];
         double c = phi[p].x * a.c - phi[p].y * a.s;
         double s = phi[p].y * a.c + phi[p].x * a.s;
+        if (wt) wt[i] = proposal(l, b.ct, b.st, c, s);
         Vec u = l.axes.p * c + l.axes.s * s, v = l.axes.s * c - l.axes.p * s;
         det[i] = {l.d * b.ct + u * b.st, {u * b.ct - l.d * b.st, v}, c, s};
     }
@@ -44,6 +48,7 @@ struct ReduceMueller {
     Mueller* mu;
     int nphi, nt, nout;
     double scale;
+    const double* wt;
     EHD void operator()(int idx) const {
 #ifdef __CUDA_ARCH__
         int group = idx >> 5, lane = idx & 31;
@@ -56,7 +61,7 @@ struct ReduceMueller {
             double c = det[k].cp, s = det[k].sp;
             Mueller m = Mueller::from(j[k] * Jones{{c, 0}, {-s, 0}, {s, 0}, {c, 0}});
 #pragma unroll
-            for (int h = 0; h < 8; ++h) v[h] += m.m[col[h]];
+            for (int h = 0; h < 8; ++h) v[h] += m.m[col[h]] * (wt ? wt[k] : 1.);
         }
 #pragma unroll
         for (int di = 16; di; di /= 2) {
@@ -84,7 +89,7 @@ struct DeviceAverage {
     }
     void integrate(FarField& far, const Light* sun, const std::vector<Rotation>& rot,
                    const std::vector<View>& views, int nout, double kH, double units, bool mixed,
-                   Mueller* out) const {
+                   Mueller* out, AzimuthProposal prop = {}) const {
         const int count = int(rot.size()), nphi = azimuth.size;
         Buffer<Rotation> poses(d, count);
         poses.set(rot.data());
@@ -96,6 +101,7 @@ struct DeviceAverage {
         const int chunk = std::min(nphi, maxwidth);
         int span = std::min(maxwidth / chunk, int(views.size()));
         far.det.resize(count * span * chunk);
+        Buffer<double> weights(d, prop.kH ? count * span * chunk : 0);
         far.result.resize(count * span * chunk);
         const double scale = kH * kH / (4. * pi) * units;
         for (int offset = 0; offset < (int)views.size(); offset += span) {
@@ -104,10 +110,11 @@ struct DeviceAverage {
             for (int p = 0; p < nphi; p += chunk) {
                 int np = std::min(chunk, nphi - p);
                 int w = nt * np;
-                d.run(count * w, Detectors{v, poses.p, sun, azimuth.p + p, w, np, far.det.p});
+                d.run(count * w,
+                      Detectors{v, poses.p, sun, azimuth.p + p, w, np, far.det.p, prop, weights.p});
                 far.launch(w, kH, mixed);
                 d.run(count * nt * 32, ReduceMueller{far.result.p, v, poses.p, far.det.p, out, np, nt, nout,
-                                                     scale * scale / nphi});
+                                                     scale * scale / nphi, weights.p});
             }
         }
         d.sync();

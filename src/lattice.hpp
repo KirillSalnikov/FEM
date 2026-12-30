@@ -52,6 +52,7 @@ class Lattice {
     uint32_t offset[shifts][3];
     int bits = 0;
     bool focused;
+    bool sideNormal = false;
     // The balanced generating vector was selected using the shortest
     // dual vectors of dyadic rules, before comparing the optical output.
     uint32_t g2, g3;
@@ -67,6 +68,14 @@ class Lattice {
         }
         while ((1 << bits) < phi) ++bits;
     }
+    // At exact backscatter the outgoing azimuth cannot change the
+    // observation direction. Concentrate incident azimuths near a side
+    // normal and give a separate joint channel to horizontal incidence.
+    void focusBackscatter(double kH, double diameter) {
+        sideNormal = true;
+        x.s = 2. / kH;
+        y.s = 10. / (kH * diameter);
+    }
     void sample(Light& l, Rotation& a, unsigned i, int rep) const {
         // Bit-reversed indices make every dyadic prefix a shifted lattice.
         uint32_t j = 0;
@@ -77,7 +86,11 @@ class Lattice {
         uint32_t w = offset[rep][2] + g3 * j;
         if (bits) w = (w >> bits) | (w << (32 - bits));
         double weight = 1.;
-        if (focused) {
+        if (sideNormal) {
+            double px = x.invert(u, .055, 0., 0.);
+            double py = y.invert(v, (.52 + .045 * x.density(u)) / px, 0., 0.);
+            weight = 1. / (px * py);
+        } else if (focused) {
             double px = x.invert(u, .045, .07, .15);
             double py = y.invert(v, (.015 + .03 * x.density(u)) / px, .07 * x.spot.pdf(u) / px,
                                  .15 * x.band.pdf(u) / px);

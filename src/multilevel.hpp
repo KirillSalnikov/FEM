@@ -1,6 +1,8 @@
 #pragma once
 #include "cli.hpp"
 #include "lattice.hpp"
+#include "prism.cuh"
+#include "checkpoint.hpp"
 #include <chrono>
 #include <iomanip>
 #include <omp.h>
@@ -37,6 +39,8 @@ class Integrator {
     Times& times;
     double kH, units;
     Lattice lattice;
+    AzimuthProposal azimuth;
+    bool usePrism() const { return c.wholeCaps && c.projected && !d.cpu; }
     std::vector<Record> rows;
     Buffer<Mode> data;
 
@@ -54,10 +58,13 @@ class Integrator {
                 const auto& r = rot[i];
                 auto& dest = sums[r.replica * nt + j];
                 for (int p = 0; p < count; ++p) {
-                    Detector det = Detector::make(sun[i], theta, atan2(r.s, r.c) + 2 * pi * p / count);
+                    double phi = atan2(r.s, r.c) + 2 * pi * p / count;
+                    double cp = cos(phi), sp = sin(phi);
+                    double w = azimuth(sun[i], cos(theta), sin(theta), cp, sp);
+                    Detector det = Detector::make(sun[i], theta, c.prismFocus ? atan2(sp, cp) : phi);
                     Jones a = job.integrate(far.begin[i], far.begin[i + 1], det);
                     auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
-                    for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * r.weight / count;
+                    for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * (r.weight * w) / count;
                 }
             }
         }
@@ -65,6 +72,9 @@ class Integrator {
 
     void extend(int id, int first, int end, const std::vector<int>& ids) {
         const Level& level = levels[id];
+        Lattice rule = lattice;
+        if (c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.)
+            rule.focusBackscatter(kH, c.diameter);
         const bool fine = id == 2;
         int nt = int(ids.size());
         Buffer<Mueller> sums(d, nt * shifts);
@@ -81,26 +91,33 @@ class Integrator {
             std::vector<Rotation> rot(count);
 #pragma omp parallel for if (!d.cpu && count >= 256) num_threads(8)
             for (int j = 0; j < count; ++j)
-                lattice.sample(lights[j], rot[j], (begin + j) / shifts, (begin + j) % shifts);
+                rule.sample(lights[j], rot[j], (begin + j) / shifts, (begin + j) % shifts);
             Buffer<Light> sun(d, count);
             sun.set(lights.data());
             Transport block;
-            int n = propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block, level.flux);
+            int n = usePrism() ? prism(d, model, sun.p, count, level.depth, c.tau, data, block, level.flux,
+                                       level.aperture)
+                               : propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block,
+                                           level.flux);
             if (fine && c.automatic && block.remaining)
                 throw std::runtime_error("unresolved transport at --max-depth, raise it or specify --depth");
             accumulate(stats, block, fine);
             traced += count;
             times.transport += ms(start);
             start = Clock::now();
-            FarField far(d, model, data, n, count, c.projected ? block.lastDirect : 0, level.aperture);
+            FarField far(d, model, data, n, count, c.projected ? block.lastDirect : 0, level.aperture,
+                         usePrism());
             d.sync();
             times.prepare += ms(start);
             start = Clock::now();
             if (d.cpu) integrateHost(far, ids, lights, rot, sums.p);
 #ifdef __CUDACC__
             else {
-                DeviceAverage avg(d, c.azimuths);
-                avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, sums.p);
+                // One azimuth suffices on axis. The Stokes rotation is
+                // averaged analytically after the coherent sum.
+                bool pole = nt == 1 && (c.theta[ids.front()] == 0. || c.theta[ids.front()] == 180.);
+                DeviceAverage avg(d, pole ? 1 : c.azimuths);
+                avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, sums.p, azimuth);
             }
 #endif
             times.diffraction += ms(start);
@@ -129,7 +146,15 @@ class Integrator {
                 }
             }
             if (active.empty()) break;
-            extend(id, first, first ? first * 2 : smallest, active);
+            int end = first ? first * 2 : smallest;
+            // Keep the 180-degree incidence proposal identical at all
+            // levels, independent of which other rows still need work.
+            if (c.prismFocus && c.theta[active.back()] == 180. && active.size() > 1) {
+                int last = active.back();
+                active.pop_back();
+                extend(id, first, end, {last});
+            }
+            extend(id, first, end, active);
         }
     }
     // A correction can have either sign and may almost vanish. Scale
@@ -162,7 +187,7 @@ class Integrator {
         // reserve while many rows remain. Neighbours can only request
         // MORE samples. The actual Mueller matrices are never smoothed.
         int pending = int(std::count(active.begin(), active.end(), true));
-        const double reserve = pending <= 5 ? .93 : (pending <= 20 ? .85 : .60);
+        const double reserve = pending <= 5 ? .92 : (pending <= 20 ? .84 : (c.fast ? .70 : .60));
         bool grow[3] = {};
         int next = 0;
         for (int j = 0; j < int(rows.size()); ++j)
@@ -177,18 +202,27 @@ class Integrator {
                 }
                 ++next;
                 const int paired = c.three ? 1 : 2;
-                if (maxima[0] < std::min(c.maxSamples, 16384)) {
+                if (maxima[0] < std::min(c.maxSamples, c.fast ? 8192 : 16384)) {
                     grow[0] = grow[paired] = true;
                     continue;
                 }
                 double a = variation(rows[j], 0, err[j]);
                 double b = variation(rows[j], paired, err[j]);
                 double h = c.three ? variation(rows[j], 2, err[j]) : 0.;
+                // Once the leading estimate hits its cap, infinite
+                // refinement of a nearly deterministic correction cannot
+                // repair its statistical uncertainty. Report the failed
+                // row without spending the entire cap on that correction.
+                if (maxima[0] >= c.maxSamples && a > c.target + b + h) {
+                    --next;
+                    active[j] = false;
+                    continue;
+                }
                 if (c.three && h >= std::max(a, b) && h > 0.45 * c.target) {
                     grow[2] = true;
                 } else {
-                    grow[0] |= a >= .55 * b;
-                    grow[paired] |= b >= .55 * a || maxima[0] >= c.maxSamples;
+                    grow[0] |= a >= .56 * b;
+                    grow[paired] |= b >= (c.fast ? .90 : .55) * a || maxima[0] >= c.maxSamples;
                     if (c.three && maxima[1] >= c.maxSamples) grow[2] = true;
                 }
             }
@@ -215,7 +249,8 @@ class Integrator {
 
   public:
     Level levels[3];
-    long long traced = 0;
+    long long traced = 0, priorTraced = 0, priorLimit = 0;
+    double priorMs = 0., integratedMs = 0.;
     int rounds = 0, maxima[3] = {};
     double worst = 0.;
     Integrator(const Config& cfg, Device& dev, const Shape& shape, const Shape* s, Transport& t, Times& tm,
@@ -223,11 +258,11 @@ class Integrator {
         : c(cfg), d(dev), model(s), stats(t), times(tm), kH(c.sizes[0] / shape.req),
           units(c.dimensionless ? 1. : c.lambda / (2 * pi)),
           lattice(c.seed, 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus, c.mbsLattice),
-          rows(c.theta.size()), data(d),
-          levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(1024, 8 * batch), c.coarseFlux,
+          azimuth{c.prismFocus ? kH : 0., c.diameter, c.n}, rows(c.theta.size()), data(d),
+          levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(4096, 32 * batch), c.coarseFlux,
                   c.coarseAperture},
-                 {c.depth, c.batch || d.cpu ? batch : std::min(256, 2 * batch), c.midFlux, c.midAperture},
-                 {c.depth, batch, c.minFlux, c.minAperture}} {}
+                 {c.midDepth, c.batch || d.cpu ? batch : std::min(1024, 8 * batch), c.midFlux, c.midAperture},
+                 {c.depth, c.batch || d.cpu ? batch : 2 * batch, c.minFlux, c.minAperture}} {}
     void integrate(std::vector<Mueller>& output) {
         auto target = c.counts;
         if (c.adaptive) {
@@ -235,6 +270,18 @@ class Integrator {
             target.assign(rows.size(), Counts{n, m, c.three ? m : 0});
         }
         std::vector<bool> active(rows.size(), true);
+        const auto start = Clock::now();
+        if (c.resume) {
+            readState(c, rows, active, target, priorTraced, priorLimit, priorMs);
+            // A previous cap may have been smaller than the startup
+            // counts. Restore the minimum work of a new run at this cap.
+            for (auto& row : target) {
+                row.coarse = std::max(row.coarse, std::min(c.maxSamples, 1024));
+                row.fine = std::max(row.fine, std::min(c.maxSamples, 128));
+                if (c.three) row.middle = std::max(row.middle, row.fine);
+            }
+            std::cerr << "Reusing " << priorTraced << " prior incidences from " << c.state << '\n';
+        }
         std::vector<Precision> err(rows.size());
         for (;;) {
             ++rounds;
@@ -248,7 +295,11 @@ class Integrator {
                 worst = std::max(worst, err[j].error());
                 for (int i = 0; i < 3; ++i) maxima[i] = std::max(maxima[i], row.count(i));
             }
+            integratedMs = ms(start);
             if (!c.adaptive) break;
+            if (!c.state.empty())
+                saveState(c, rows, active, priorTraced + traced, priorLimit + stats.remaining,
+                          priorMs + integratedMs);
             int next = refine(err, active, target);
             std::cerr << "Round " << rounds << " | max counts " << maxima[0];
             if (c.three) std::cerr << " / " << maxima[1];
@@ -291,11 +342,14 @@ class Integrator {
     }
     void report(std::ostream& out) const {
         out << ",\"integration\":\"" << (c.adaptive ? "adaptive" : "plan") << "\",\"sampling\":\""
-            << (c.focus ? "hollow" : "uniform") << "\",\"shifts\":" << shifts
-            << ",\"low_depth\":" << c.lowDepth << ",\"coarse_flux\":" << c.coarseFlux
-            << ",\"coarse_aperture\":" << c.coarseAperture << ",\"low_batch\":" << levels[0].batch
-            << ",\"max_low_count\":" << maxima[0] << ",\"max_fine_count\":" << maxima[2]
-            << ",\"traced\":" << traced << ",\"rounds\":" << rounds << ",\"pointwise95\":";
+            << (c.prismFocus ? "prism"
+                : c.focus    ? "hollow"
+                             : "uniform")
+            << "\",\"shifts\":" << shifts << ",\"low_depth\":" << c.lowDepth
+            << ",\"coarse_flux\":" << c.coarseFlux << ",\"coarse_aperture\":" << c.coarseAperture
+            << ",\"low_batch\":" << levels[0].batch << ",\"max_low_count\":" << maxima[0]
+            << ",\"max_fine_count\":" << maxima[2] << ",\"traced\":" << traced << ",\"rounds\":" << rounds
+            << ",\"pointwise95\":";
         if (std::isfinite(worst))
             out << worst;
         else
@@ -303,8 +357,12 @@ class Integrator {
         out << ",\"lattice\":\"" << (c.mbsLattice ? "mbs" : "balanced")
             << "\",\"levels\":" << (c.three ? 3 : 2);
         if (c.three)
-            out << ",\"mid_flux\":" << c.midFlux << ",\"mid_aperture\":" << c.midAperture
-                << ",\"max_middle_count\":" << maxima[1] << ",\"middle_batch\":" << levels[1].batch;
+            out << ",\"mid_depth\":" << c.midDepth << ",\"mid_flux\":" << c.midFlux
+                << ",\"mid_aperture\":" << c.midAperture << ",\"max_middle_count\":" << maxima[1]
+                << ",\"middle_batch\":" << levels[1].batch;
+        if (!c.state.empty())
+            out << ",\"previous_traced\":" << priorTraced << ",\"previous_at_limit\":" << priorLimit
+                << ",\"integration_cumulative_ms\":" << priorMs + integratedMs;
         if (c.adaptive)
             out << ",\"rtol\":" << c.target << ",\"converged\":" << (worst <= c.target ? "true" : "false");
     }

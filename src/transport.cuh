@@ -157,12 +157,12 @@ struct Prepare {
         if (direct)
             for (int j = 0; j < n; ++j) raiseCutoff(cutoff + u.panel / faces, tau * b[j].F.sq());
         auto& dst = splitOut[i];
-        double area = minFlux > 0. && !direct ? f.area * (1. + f.tri) * u.support.area() : 0.;
+        double area = minFlux > 0. && !direct ? f.jacobian() * u.support.area() : 0.;
         for (int k = 0; k < 2; ++k) {
             Emitter& e = dst.part[k];
             e.ice = -1;
             // An exterior wave leaving a vertical side cannot re-enter.
-            if (k >= n || (!b[k].ice && panel / 6 == 1)) continue;
+            if (k >= n || (!b[k].ice && (panel / 6 == 1 || model->mu == 0.))) continue;
             Jones A = b[k].F * u.wave.value;
             double power = A.sq();
             if (power == 0. || (!direct && power < cutoff[u.panel / faces])) continue;

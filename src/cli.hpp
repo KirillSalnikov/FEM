@@ -17,6 +17,8 @@ inline constexpr const char* usage = R"(FEM | coherent diffraction by a solid or
       --wavelength-um 0.532 --beta 53.1 --gamma 13.7 --output results/column
 
 Shape and material
+  --scice-column           solid column from ka and wavelength (one size)
+  --caps auto|split|whole  tessellate or merge planar hexagonal ends
   --particle 1 H D         solid column, diameter across opposite vertices
   --particle 10 H D A      hollow column, A = atan(mu H / D) in degrees
   --diameter R --mu M      alternative D/H and relative cavity depth (0.7, 0.8)
@@ -41,13 +43,16 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --max-orientations N     limit per shift, power of two (131072)
   --orientation-plan CSV   fixed counts per angle, e.g. a previous _plan.csv
   --lattice balanced|mbs    rank-1 rule, balanced by default
-  --sampling auto|uniform|hollow   importance density (auto)
+  --sampling auto|uniform|hollow|prism   importance density (auto)
   --low-depth N            depth of the coupled control (4)
   --coarse-flux F          flux threshold for the control
   --coarse-aperture A      projected aperture threshold for the control
+  --mid-depth N            depth for the middle level (default final depth)
   --mid-flux F             intermediate flux threshold (1e-5, three levels)
   --mid-aperture A         intermediate aperture threshold (2e-5)
   --seed N                 offset for the eight lattice shifts (373)
+  --checkpoint FILE        atomically save --fullauto after each round
+  --resume FILE            resume compatible sums, update after each round
   --save-replicas          also write the eight independent estimates
   --phi-points P           power of two (64, or from the plan)
   A plan fixes the grid. It does not certify the target. An adaptive run
@@ -101,7 +106,8 @@ struct Config {
     int maxSamples = 131072, lowDepth = 4;
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
-    bool three = false, mbsLattice = false;
+    bool three = false, mbsLattice = false, prismFocus = false;
+    int midDepth = -1;
     double midFlux = 1.e-5, midAperture = 2.e-5;
     std::vector<Counts> counts;
     bool multilevel() const { return adaptive || !plan.empty(); }
@@ -121,9 +127,9 @@ struct Config {
             std::string t, a, b, h, p, more;
             if (!(row >> t >> a) || (three && !(row >> h)) || !(row >> b >> p) || row >> more)
                 throw std::invalid_argument("invalid orientation plan row");
-            const int mid = three ? integer(h, 1, 1048576) : 0;
+            const int mid = three ? integer(h, 1, 67108864) : 0;
             double x = number(t);
-            const int n = integer(a, 1, 1048576), m = integer(b, 1, 1048576), k = integer(p, 1, 65536);
+            const int n = integer(a, 1, 67108864), m = integer(b, 1, 67108864), k = integer(p, 1, 65536);
             if (x < 0. || x > 180. || (!theta.empty() && x <= theta.back()) || theta.size() >= 8192)
                 throw std::invalid_argument(
                     "expected at most 8192 strictly increasing theta angles in [0,180]");
@@ -141,7 +147,7 @@ struct Config {
     double diameter = .7, mu = .8, n = 1.3116, lambda = .532, tau = 1.e-10;
     double minFlux = 0., minAperture = 0.;
     std::string precision = "auto";
-    bool fast = false, mixed = false;
+    bool fast = false, mixed = false, scice = false, wholeCaps = false;
     double beta = 53.1, gamma = 13.7, phi = 0.;
     std::vector<double> sizes, theta;
     int threads = 0, count = 1, batch = 0, seed = 373, azimuths = 1, depth = 2048;
@@ -151,11 +157,13 @@ struct Config {
 #else
     bool cpu = true;
 #endif
+    bool resume = false;
+    std::filesystem::path state;
     std::filesystem::path output = "mueller.csv";
     explicit Config(int argc, char** argv) {
         bool explicitModel = false, explicitDepth = false, phiSet = false, controlFlux = false,
              controlArea = false, autoSetting = false, mlSetting = false, azimuthSet = false;
-        std::string sampling = "auto";
+        std::string sampling = "auto", caps = "auto";
         bool fluxSet = false, apertureSet = false, midSet = false;
         bool explicitCutoff = false, fixed = false, ratio = false, particle = false, cap = false,
              grid = false, uniform = false;
@@ -172,6 +180,10 @@ struct Config {
             if (k == "--help" || k == "-h") {
                 std::cout << usage;
                 std::exit(0);
+            } else if (k == "--scice-column" || k == "--sciice-column") {
+                scice = true;
+            } else if (k == "--caps") {
+                caps = next();
             } else if (k == "--particle") {
                 if (particle) throw std::invalid_argument("specify one particle");
                 particle = true;
@@ -274,7 +286,7 @@ struct Config {
                 target = real();
             } else if (k == "--max-orientations") {
                 autoSetting = true;
-                maxSamples = integer(next(), 16, 1048576);
+                maxSamples = integer(next(), 16, 67108864);
             } else if (k == "--orientation-plan") {
                 plan = next();
                 if (plan.empty()) throw std::invalid_argument("empty orientation plan path");
@@ -298,12 +310,20 @@ struct Config {
                 mlSetting = true;
                 controlArea = true;
                 coarseAperture = real();
+            } else if (k == "--mid-depth") {
+                midSet = true;
+                midDepth = integer(next(), 0, 8192);
             } else if (k == "--mid-flux") {
                 midSet = true;
                 midFlux = real();
             } else if (k == "--mid-aperture") {
                 midSet = true;
                 midAperture = real();
+            } else if (k == "--checkpoint" || k == "--resume") {
+                if (!state.empty()) throw std::invalid_argument("specify just one checkpoint path");
+                state = next();
+                if (state.empty()) throw std::invalid_argument("empty checkpoint path");
+                resume = k == "--resume";
             } else if (k == "--save-replicas") {
                 mlSetting = true;
                 saveReplicas = true;
@@ -318,6 +338,17 @@ struct Config {
             else
                 throw std::invalid_argument("unknown option " + k + ", try --help");
         }
+        if (scice) {
+            if (particle || ratio || sizes.size() != 1 || !(sizes.front() > 0.) || !(lambda > 0.))
+                throw std::invalid_argument("--scice-column requires one positive --ka and no other shape");
+            const auto body = Dimensions::scice(sizes.front(), lambda);
+            mu = 0.;
+            diameter = body.diameter / body.height;
+        }
+        if (caps != "auto" && caps != "whole" && caps != "split")
+            throw std::invalid_argument("expected auto, whole or split caps");
+        if (caps == "whole" && mu != 0.) throw std::invalid_argument("whole caps require a solid column");
+        wholeCaps = mu == 0. && (caps == "whole" || (caps == "auto" && (scice || fast)));
         if (autoSetting && !adaptive)
             throw std::invalid_argument("--rtol and --max-orientations require --fullauto");
         if (mlSetting && !multilevel())
@@ -329,8 +360,8 @@ struct Config {
                 throw std::invalid_argument("the plan already specifies theta and phi counts");
             if (!powerOfTwo(maxSamples) || !(target > 0. && target < 1.))
                 throw std::invalid_argument("expected dyadic sample cap and 0 < rtol < 1");
-            if (sampling != "auto" && sampling != "uniform" && sampling != "hollow")
-                throw std::invalid_argument("expected auto, uniform or hollow sampling");
+            if (sampling != "auto" && sampling != "uniform" && sampling != "hollow" && sampling != "prism")
+                throw std::invalid_argument("expected auto, uniform, hollow or prism sampling");
             sweep = true;
             if (!explicitModel) projected = true;
             if (!explicitDepth && !cap) {
@@ -347,6 +378,9 @@ struct Config {
             if (coarseFlux < 0. || coarseAperture < 0. || !std::isfinite(coarseAperture * coarseAperture) ||
                 (!projected && coarseAperture != 0.))
                 throw std::invalid_argument("invalid control thresholds for diffraction model");
+            if (sampling == "prism" && mu != 0.)
+                throw std::invalid_argument("prism sampling requires a solid column");
+            prismFocus = sampling == "prism" || (sampling == "auto" && (scice || fast) && mu == 0.);
             focus = sampling == "hollow" || (sampling == "auto" && mu > 0.);
         }
         if (!explicitCutoff && sweep) tau = 1.e-7;
@@ -409,6 +443,9 @@ struct Config {
                 for (int i = 0; i < points; ++i)
                     theta.push_back(i == points - 1 ? stop : start + (stop - start) * i / (points - 1));
         }
+        if (midDepth < 0) midDepth = depth;
+        if (three && (midDepth < lowDepth || midDepth > depth))
+            throw std::invalid_argument("expected low depth <= middle depth <= final depth");
         if (!three && midSet)
             throw std::invalid_argument("middle level requires --fast --fullauto or a three-level plan");
         if (three && (midFlux < 0. || midAperture < 0. || !std::isfinite(midAperture * midAperture) ||
@@ -418,6 +455,15 @@ struct Config {
             throw std::invalid_argument("split the lattice run into fewer theta angles");
         if (output.empty()) throw std::invalid_argument("empty output path");
         if (output.extension() != ".csv") output /= "mueller.csv";
+        if (!state.empty()) {
+            if (!adaptive || n == 1.)
+                throw std::invalid_argument("checkpoints require a nontransparent --fullauto problem");
+            if (state.extension() == ".csv" || state == output)
+                throw std::invalid_argument("use a separate non-CSV checkpoint, e.g. run.fem");
+            if (resume != std::filesystem::exists(state))
+                throw std::invalid_argument(resume ? "missing checkpoint"
+                                                   : "checkpoint exists, select --resume or a new file");
+        }
     }
 };
 struct Pose {

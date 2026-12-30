@@ -35,7 +35,7 @@ struct Project {
         // Area times the Frobenius norm of the equivalent J,K currents.
         // This only culls escaping waves. Never cull the negative shadow.
         if (minAperture > 0.) {
-            const double area = r.support.area() * f.area * (1. + f.tri);
+            const double area = r.support.area() * f.jacobian();
             const double c = dot(f.n, r.wave.d);
             if (area * area * r.wave.value.sq() * (1. + c * c) < minAperture * minAperture) r.panel = -1;
         }
@@ -54,19 +54,20 @@ struct PrepareSources {
     int* next;
     Source* dst;
     int projectedCount;
+    int shadowPrefix;
     EHD void operator()(int i) const {
         const Mode& m = mode[i];
         if (m.panel < 0) return;
         int j = add(next + m.panel / faces);
         int face = m.panel % faces;
         const Wave& w = m.wave;
-        if (!projectedCount) {
+        if (!projectedCount && !shadowPrefix) {
             dst[j] = source(*model, face, m.support, w.d, w.value, w.delay, i);
             return;
         }
         const auto& f = model->f[face];
-        bool shadow = i >= projectedCount;
-        double jac = f.area * (1. + f.tri) * (signed_area(m.support) < 0. ? -1. : 1.);
+        bool shadow = shadowPrefix ? i < shadowPrefix : i >= projectedCount;
+        double jac = f.jacobian() * (signed_area(m.support) < 0. ? -1. : 1.);
         if (shadow) jac *= -fabs(dot(w.d, f.n));
         Source a{{}, w.d, w.delay, jac, face + (shadow ? faces : 0), i};
         a.current.add(shadow ? w.d : f.n, w.d, 1., w.value);
@@ -136,10 +137,10 @@ struct FarField {
     double packedK = 0.;
 #endif
     FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount,
-             double minAperture = 0.)
+             double minAperture = 0., bool projectedPrefix = false)
         : d(dev), shape(s), rows(data.p), begin(batch + 1), src(dev), tiles(dev), det(dev), result(dev) {
         int physical = n;
-        if (shadowCount) {
+        if (shadowCount && !projectedPrefix) {
             data.grow(n + shadowCount, n);
             rows = data.p;
             Buffer<int> errors(d, 1);
@@ -156,7 +157,8 @@ struct FarField {
         if (begin.back() < 1 || begin.back() > n) throw std::runtime_error("invalid incidence groups");
         src.resize(begin.back());
         cursor.set(begin.data());
-        d.run(n, PrepareSources{shape, rows, cursor.p, src.p, shadowCount ? physical : 0});
+        d.run(n, PrepareSources{shape, rows, cursor.p, src.p, shadowCount ? physical : 0,
+                                projectedPrefix ? shadowCount : 0});
         if (!d.cpu) {
             std::vector<Tile> jobs;
             constexpr int span = 64;

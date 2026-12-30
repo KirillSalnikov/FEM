@@ -1,0 +1,82 @@
+#pragma once
+#include "model.hpp"
+
+namespace eik {
+// An unbiased change of variables for an extruded solid. We use the
+// directions of the central rays to propose azimuths. Diffraction and
+// interference are still evaluated over the entire circle.
+struct AzimuthProposal {
+    double kH, diameter, n;
+    struct Pair {
+        double x, y, a, weight;
+        EHD double density(double c, double s) const {
+            // Sum of the two wrapped Cauchy densities, each with half
+            // the mass. Chord lengths remain accurate at very small a.
+            double base = 4. * a * a + (1. - a * a) * (c - x) * (c - x);
+            double p = base + (1. - a * a) * (s - y) * (s - y);
+            double m = base + (1. - a * a) * (s + y) * (s + y);
+            return 2. * a * weight * (1. / p + 1. / m);
+        }
+    };
+    EHD double operator()(const Light& sun, double ct, double st, double& c, double& s) const {
+        // With the incident basis in Light, s_z = ca + cb*cos(phi).
+        if (kH == 0.) return 1.;
+        double ca = sun.d.z * ct, cb = sun.axes.p.z * st;
+        if (fabs(cb) < 1.e-10) return 1.;
+        // The side wall conserves p_z. Cap reflection changes its sign
+        // and refraction across a cap changes p_z^2 by +/- (n^2-1).
+        // Each magnitude may have either sign after internal reflections.
+        Pair lobes[6];
+        int count = 0;
+        double sum = 0.;
+        const double z = sun.d.z;
+        for (int q = 0; q < 6; q++) {
+            double z2 = z * z + (q < 2 ? 0. : (q < 4 ? 1. - n * n : n * n - 1.));
+            if (z2 < 0. || z2 > 1.) continue;
+            const double target = (q % 2 ? 1. : -1.) * sqrt(z2);
+            const double t = (target - ca) / cb;
+            // Widths in longitudinal momentum are proportional to
+            // 1/(kH) on a side wall and 1/(kD) on a cap.
+            const double dz = q < 2 ? 4. / kH : 5. / (kH * diameter);
+            const double w = fabs(dz / cb);
+            if (fabs(t) > 1. + 4. * w || w > .75) continue;
+            const double x = fmax(-1., fmin(1., t)), y = sqrt(fmax(0., 1. - x * x));
+            const double a = fmin(1., .5 * w / sqrt(y * y + .5 * w));
+            if (!(a > 1.e-14)) continue;
+            const double weight = q == 0 ? .55 : (q == 1 ? .2 : .12);
+            lobes[count++] = {x, y, a, weight};
+            sum += weight;
+        }
+        if (!count) return 1.;
+        // Positive uniform component guarantees support away from all lobes.
+        constexpr double base = .20;
+        double u = atan2(s, c) / (2. * pi) + .5;
+        u = (u >= 1. ? 0. : u) * (base + sum);
+        Pair choice{1., 0., 1., 1.};
+        double f = u / base;
+        u -= base;
+        for (int j = 0; j < count; j++) {
+            auto v = lobes[j];
+            if (u >= 0. && u < v.weight) {
+                f = 2. * u / v.weight;
+                if (f >= 1.) {
+                    f -= 1.;
+                    v.y = -v.y;
+                }
+                choice = v;
+            }
+            u -= v.weight;
+        }
+        // tan(delta/2) = a tan(pi(f-1/2)) avoids an inverse tangent
+        // when forming the sampled (cos(phi), sin(phi)).
+        double sh = sin(pi * (f - .5)) * choice.a, ch = cos(pi * (f - .5));
+        double norm = 1. / (sh * sh + ch * ch);
+        double r = (ch * ch - sh * sh) * norm, i = 2. * sh * ch * norm;
+        c = choice.x * r - choice.y * i;
+        s = choice.y * r + choice.x * i;
+        double p = base;
+        for (int j = 0; j < count; j++) p += lobes[j].density(c, s);
+        return (base + sum) / p;
+    }
+};
+} // namespace eik
