@@ -11,6 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from compare_mbs import angular_error, coefficient_error
 from read_femt import Matrix
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+from verify_scice import pool, T7
+
 
 def generate(binary, root, name, symmetry):
     file = root / (name + ".csv")
@@ -76,7 +79,25 @@ def check(binary, root):
         raise AssertionError("truncated matrix accepted")
 
 
+def check_groups():
+    # A common multiplicative fluctuation has a nonzero uncertainty
+    # for the intensity, while all normalized elements are constant.
+    base = np.linspace(.1, 1., 16)
+    base[0] = 2.
+    first = np.arange(10., 18.)[None, :, None]*base
+    second = np.arange(10., 26., 2.)[None, :, None]*base
+    a, d = pool(first, second)
+    np.testing.assert_allclose(a[0], 15.25*base)
+    np.testing.assert_allclose(d[0, :2], 100.*3.5/15.25)
+    np.testing.assert_allclose(d[0, 2], 100.*T7*np.sqrt((6.+24.)/8)/2/15.25)
+    assert d[0, 3] < 1.e-12
+    b, e = pool(second, first)
+    np.testing.assert_allclose(a, b)
+    np.testing.assert_allclose(d, e)
+
+
 if __name__ == "__main__":
+    check_groups()
     with tempfile.TemporaryDirectory() as work:
         check(sys.argv[1], Path(work))
     print("Matrix reader and comparison checks passed")
