@@ -5,11 +5,11 @@ ARCH ?= 86
 CXXFLAGS ?= -O3 -Wall -Wextra
 CPPFLAGS += -Isrc
 NVFLAGS ?= -O3 -lineinfo
-HEADERS := $(wildcard src/*.hpp src/*.cuh)
+HEADERS := $(wildcard src/*.hpp src/*.cuh src/tmatrix/*.hpp src/tmatrix/*.cuh)
 UNIT := $(patsubst tests/%.cpp,build/%,$(wildcard tests/test_*.cpp))
 DEFAULT := $(if $(shell command -v $(NVCC) 2>/dev/null),cuda,cpu)
 
-.PHONY: all cpu cuda test check-gpu clean
+.PHONY: all cpu cuda test check-tools check-gpu clean
 all: $(DEFAULT)
 cpu: bin/fem_cpu
 	ln -sfn fem_cpu bin/fem
@@ -20,12 +20,14 @@ bin build:
 bin/fem_cpu: src/main.cpp $(HEADERS) Makefile | bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fopenmp $< -o $@
 bin/fem_cuda: src/main.cpp $(HEADERS) Makefile | bin
-	$(NVCC) -x cu $(CPPFLAGS) $(NVFLAGS) -std=c++17 -arch=sm_$(ARCH) -ccbin $(HOST) -Xcompiler -fopenmp $< -o $@
+	$(NVCC) -x cu $(CPPFLAGS) $(NVFLAGS) -std=c++17 -arch=sm_$(ARCH) -ccbin $(HOST) -Xcompiler -fopenmp $< -o $@ -lcufft
 build/test_%: tests/test_%.cpp $(HEADERS) Makefile | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fopenmp $< -o $@
 test: $(UNIT) bin/fem_cpu
 	@set -e; for t in $(UNIT); do ./$$t; done
 	OMP_NUM_THREADS=4 python3 tests/check.py ./bin/fem_cpu
+check-tools: bin/fem_cpu
+	python3 tests/check_matrix.py ./bin/fem_cpu
 check-gpu: bin/fem_cpu bin/fem_cuda
 	OMP_NUM_THREADS=4 python3 tests/check.py ./bin/fem_cpu ./bin/fem_cuda
 clean:

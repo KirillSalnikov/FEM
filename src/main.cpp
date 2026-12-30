@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "multilevel.hpp"
+#include "tmatrix/solve.cuh"
 #include <optional>
 #include <chrono>
 #include <omp.h>
@@ -153,6 +154,7 @@ int run(const Config& c) {
     auto start = Clock::now();
     if (c.threads) omp_set_num_threads(c.threads);
     Shape shape(c.n, c.diameter, c.mu, c.wholeCaps);
+    if (c.tm.dry) return tm::preview(c, c.mesh.present() ? c.mesh.req : shape.req);
     Device d(c.cpu);
     int batch = c.batch ? c.batch : (c.cpu ? 1 : int(std::clamp<size_t>(d.budget / (32u << 20), 1, 128)));
     if (!c.multilevel()) batch = std::min(batch, c.count);
@@ -164,6 +166,10 @@ int run(const Config& c) {
         shape.attach(panels.p, int(c.mesh.panels.size()), c.mesh.req);
     }
     body.set(&shape);
+    if (c.tm.enabled) {
+        if (c.mixed) return tm::solve<float>(c, d, shape.req, body.p, out, start);
+        return tm::solve<double>(c, d, shape.req, body.p, out, start);
+    }
     Transport stats;
     Times t;
     double init = ms(start);

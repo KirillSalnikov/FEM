@@ -40,6 +40,17 @@ Illumination and detectors (all angles in degrees)
   --theta-points N         equally spaced including endpoints (181)
   --theta-grid-file PATH   alternatively read increasing theta values from text
 
+Transition matrix (one size, default projected, depth 8)
+  --tmatrix                project the Jones kernel and average the finite expansion
+  --lin L --lout L         incident and outgoing multipole orders
+  --nt N --nphi P --nout M full incident grid N x P, outgoing grid M x 2M
+  --build-only             construct and save the matrix without its average
+  --mean-only              construct and average in memory, skip the matrix file
+  --nodal-mean             use incident quadrature and analytic roll averaging
+  --check-lin              compute both means on the same rays, write _nodal.csv
+  --dry-run                print orders and storage estimate before allocating
+                           the default matrix file is <output stem>_T.femt
+
 Isotropic orientation integration (one size, default projected, depth 24)
   --fullauto               adapt sample counts for each requested theta
   --rtol R                 pointwise statistical target (0.01 means 1 percent)
@@ -106,7 +117,14 @@ struct Counts {
 inline bool powerOfTwo(int n) {
     return n > 0 && (n & (n - 1)) == 0;
 }
+struct TRequest {
+    bool enabled = false, buildOnly = false, meanOnly = false, dry = false;
+    bool nodal = false, checkLin = false;
+    bool construct() const { return !(meanOnly && nodal); }
+    int lin = 0, lout = 0, nt = 0, nphi = 0, nout = 0;
+};
 struct Config {
+    TRequest tm;
     bool adaptive = false, saveReplicas = false, focus = false;
     int maxSamples = 131072, lowDepth = 4;
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
@@ -190,6 +208,30 @@ struct Config {
             if (k == "--help" || k == "-h") {
                 std::cout << usage;
                 std::exit(0);
+            } else if (k == "--tmatrix") {
+                tm.enabled = true;
+            } else if (k == "--lin" || k == "--lout" || k == "--nt" || k == "--nphi" || k == "--nout") {
+                int val = integer(next(), 1, 1000000);
+                if (k == "--lin")
+                    tm.lin = val;
+                else if (k == "--lout")
+                    tm.lout = val;
+                else if (k == "--nt")
+                    tm.nt = val;
+                else if (k == "--nphi")
+                    tm.nphi = val;
+                else
+                    tm.nout = val;
+            } else if (k == "--nodal-mean") {
+                tm.nodal = true;
+            } else if (k == "--check-lin") {
+                tm.checkLin = true;
+            } else if (k == "--mean-only") {
+                tm.meanOnly = true;
+            } else if (k == "--build-only") {
+                tm.buildOnly = true;
+            } else if (k == "--dry-run") {
+                tm.dry = true;
             } else if (k == "--obj" || k == "--particle-file") {
                 if (!meshFile.empty()) throw std::invalid_argument("specify one mesh");
                 obj = k == "--obj";
@@ -387,7 +429,8 @@ struct Config {
         if (caps != "auto" && caps != "whole" && caps != "split")
             throw std::invalid_argument("expected auto, whole or split caps");
         if (caps == "whole" && mu != 0.) throw std::invalid_argument("whole caps require a solid column");
-        wholeCaps = !mesh.present() && mu == 0. && (caps == "whole" || (caps == "auto" && (scice || fast)));
+        wholeCaps = !mesh.present() && mu == 0. &&
+                    (caps == "whole" || (caps == "auto" && (scice || fast || tm.enabled)));
         if (autoSetting && !adaptive)
             throw std::invalid_argument("--rtol, --max-orientations and --allocation require --fullauto");
         if (mlSetting && !multilevel())
@@ -430,6 +473,21 @@ struct Config {
                          (sampling == "prism" || (sampling == "auto" && (scice || fast) && mu == 0.));
             focus = useSymmetry && (sampling == "hollow" || (sampling == "auto" && mu > 0.));
         }
+        if (tm.enabled) {
+            if (sweep || fixed || azimuthSet || phiSet || jones || (tm.meanOnly && tm.buildOnly))
+                throw std::invalid_argument("select one T-matrix mode without explicit orientation options");
+            if (int(tm.checkLin) + int(tm.nodal) + int(tm.buildOnly) > 1)
+                throw std::invalid_argument("choose --nodal-mean, --check-lin or --build-only");
+            if (sizes.size() > 1) throw std::invalid_argument("pass one size per T-matrix");
+            sweep = true;
+            if (!explicitModel) projected = true;
+            if (!explicitDepth && !cap) {
+                automatic = false;
+                depth = 8;
+            }
+        } else if (tm.lin || tm.lout || tm.nt || tm.nphi || tm.nout || tm.dry || tm.checkLin || tm.nodal ||
+                   tm.buildOnly || tm.meanOnly)
+            throw std::invalid_argument("T-matrix settings require --tmatrix");
         if (!explicitCutoff && sweep) tau = 1.e-7;
         if (!cpu && threads) throw std::invalid_argument("--threads requires --backend cpu");
         if (particle && ratio) throw std::invalid_argument("choose --particle or --diameter and --mu");
@@ -457,9 +515,10 @@ struct Config {
         if (cpu && precision == "mixed") throw std::invalid_argument("mixed precision requires CUDA");
         double kmax = *std::max_element(sizes.begin(), sizes.end()) / shape.req;
         double kmin = *std::min_element(sizes.begin(), sizes.end()) / shape.req;
-        mixed = !cpu && (precision == "mixed" ||
-                         (precision == "auto" && sweep && kmin >= 64. &&
-                          kmax * (mesh.present() ? sqrt(3.) : sqrt(1. + diameter * diameter)) <= 2048.));
+        mixed = !cpu &&
+                (precision == "mixed" ||
+                 (precision == "auto" && sweep && (kmin >= 64. || (tm.enabled && kmin >= 16. && n >= 1.01)) &&
+                  kmax * (mesh.present() ? sqrt(3.) : sqrt(1. + diameter * diameter)) <= 2048.));
         if (fast) {
             if (!projected || !sweep) throw std::invalid_argument("--fast requires a projected average");
             if (!fluxSet) minFlux = 1.e-7;

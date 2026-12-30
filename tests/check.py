@@ -209,6 +209,70 @@ def meshes(cpu, gpu=None):
             run(cpu, "--obj", tetra, *opts, *args, fail=True)
 
 
+def transition(cpu, gpu=None):
+    base = ["--ka", 3, "--mu", 0, "--lin", 10, "--lout", 8, "--nt", 12,
+            "--nphi", 24, "--nout", 10, "--depth", 3, "--theta-points", 15]
+    for args in (["--lin", 5], ["--tmatrix", "--nphi", 22],
+                 ["--tmatrix", "--nt", 9], ["--tmatrix", "--nout", 8],
+                 ["--tmatrix", "--fullauto"], ["--tmatrix", "--jones"],
+                 ["--tmatrix", "--nodal-mean", "--check-lin"],
+                 ["--tmatrix", "--mean-only", "--build-only"]):
+        run(cpu, *base, *args, fail=True)
+
+    def simulate(exe, *args):
+        return run(exe, *base, "--tmatrix", *args)[:2]
+
+    info, direct = simulate(cpu)
+    no_sym, general = simulate(cpu, "--symmetry", "none", "--mean-only")
+    require(info["incidences"] * 24 == no_sym["incidences"] and
+            compare(direct, general) < 2e-7, "T-matrix symmetry")
+    _, zero = simulate(cpu, "--index", 1.)
+    require(all(v == 0. for row in zero for v in row[2:]), "transparent transition matrix")
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "matrix.csv"
+        matrix = path.with_name("matrix_T.femt")
+        cmd = [cpu, *map(str, base), "--tmatrix", "--output", str(path)]
+        def status(option):
+            p = subprocess.run(cmd + [option], check=True, text=True, capture_output=True)
+            return json.loads(p.stdout)
+        dry = status("--dry-run")
+        require(not matrix.exists() and not path.exists(), "dry run produced files")
+        status("--build-only")
+        require(matrix.exists() and not path.exists(), "wrong build-only output")
+        with matrix.open("rb") as f:
+            h = json.loads(f.readline())
+            require(h["format"] == "FEM-T1" and h["value_bytes"] == dry["value_bytes"] and
+                    f.tell() + 20*h["bands"] + 4*h["ids"] + h["value_bytes"] == matrix.stat().st_size,
+                    "inconsistent transition matrix header")
+        matrix.unlink()
+        status("--mean-only")
+        require(not matrix.exists() and path.exists(), "wrong mean-only output")
+        no_matrix = subprocess.run(cmd + ["--nodal-mean", "--mean-only"],
+                                   check=True, text=True, capture_output=True)
+        a = table(path)
+        require(not matrix.exists() and not json.loads(no_matrix.stdout)["constructed"],
+                "constructed unused T-matrix")
+        delta = status("--check-lin")["input_projection_delta"]
+        b = table(path.with_name("matrix_nodal.csv"))
+        require(compare(a, b) < 1e-12 and
+                abs(compare(table(path), b) - delta) < 1e-10, "input truncation check")
+    if gpu:
+        _, nodal = simulate(gpu, "--nodal-mean", "--mean-only")
+        require(compare(nodal, a) < 2e-6, "CPU vs CUDA nodal quadrature")
+        _, cross = simulate(gpu)
+        _, mixed = simulate(gpu, "--precision", "mixed")
+        require(compare(direct, cross) < 2e-6 and compare(direct, mixed) < 2e-4,
+                "CPU vs CUDA projection")
+        for model in ("surface", "projected"):
+            args = ["--ka", 3, "--obj", "examples/tetra.obj", "--depth", 1, "--tmatrix",
+                    "--lin", 4, "--lout", 5, "--diffraction", model, "--theta-points", 7]
+            _, a, _ = run(cpu, *args)
+            _, b, _ = run(gpu, *args)
+            require(compare(a, b) < 2e-7, "mesh projection")
+    print("T-matrix checks passed")
+
+
+
 def main():
     cpu = sys.argv[1]
     for binary in sys.argv[1:]:
@@ -272,6 +336,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    transition(*sys.argv[1:])
     meshes(*sys.argv[1:])
     checkpoint(cpu)
     lattice(*sys.argv[1:])

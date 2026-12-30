@@ -1,0 +1,95 @@
+#include "tmatrix/mean.cuh"
+#include <iostream>
+
+using namespace eik;
+namespace t = eik::tm;
+static void check(bool valid, const char* why) {
+    if (!valid) throw std::runtime_error(why);
+}
+// Direct evaluation in the laboratory frame. This test has no Wigner
+// rotations, frequency selection, helicities or symmetry assumptions.
+static std::vector<t::Pair> basis(double polar, double az, int L) {
+    std::vector<t::Pair> b(t::size(L));
+    t::meridian(polar, L, b.data());
+    for (auto k : t::modes(L)) b[k.id()] = b[k.id()] * cis(k.m * az);
+    return b;
+}
+static Mueller quadrature(const Config& c, const t::Matrix<double>& matrix, double theta) {
+    auto& p = matrix.plan;
+    int a = p.rin, b = p.rout;
+    t::Rule rule(a + b + 2);
+    int na = 2 * (a + b) + 3, nr = 2 * b + 5;
+    Mueller answer{};
+    for (int q = 0; q < int(rule.angle.size()); q++)
+        for (int j = 0; j < na; j++) {
+            double t = rule.angle[q], phi = (j + .21) * 2 * pi / na;
+            Light light(pi - t, -phi);
+            auto u = basis(t, phi, a);
+            std::vector<t::Pair> coeff(t::size(b));
+            for (auto g : matrix.layout.bands)
+                for (int k = 0; k < g.n; k++)
+                    coeff[g.row] =
+                        coeff[g.row] + u[matrix.ids.p[g.col + k]].conj() * matrix.value.p[g.first + k].wide();
+            for (int r = 0; r < nr; r++) {
+                double roll = (r + .31) * 2 * pi / nr;
+                auto out = Detector::make(light, theta, roll);
+                double ot = acos(std::clamp(out.d.z, -1., 1.)), op = atan2(out.d.y, out.d.x);
+                Light frame(pi - ot, -op);
+                auto v = basis(ot, op, b);
+                Jones f{};
+                for (int k = 0; k < t::size(b); k++) {
+                    auto x = v[k], y = coeff[k];
+                    f = f + Jones{x.p * y.p, x.p * y.s, x.s * y.p, x.s * y.s};
+                }
+                f = change(out.axes, frame.axes) * f *
+                    change(light.axes, Detector::make(light, 0., roll).axes);
+                auto m = Mueller::from(f * Z{0., -2. * c.lambda});
+                for (int k = 0; k < 16; k++) answer.m[k] += rule.weight[q] * m.m[k] / (2. * na * nr);
+            }
+        }
+    return answer;
+}
+static void mean() {
+    char arg0[] = "test", arg1[] = "--ka", arg2[] = "1";
+    char* argv[] = {arg0, arg1, arg2};
+    Config c(3, argv);
+    c.useSymmetry = false;
+    c.tm.lin = 2;
+    c.tm.lout = 3;
+    c.theta = {0., 27.3, 90., 120., 180.};
+    Device device(true);
+    t::Plan plan(c, 1.);
+    t::Matrix<double> matrix(device, plan);
+    std::mt19937 rnd(19);
+    std::uniform_real_distribution<double> h(-1., 1.);
+    for (int j = 0; j < matrix.value.size; j++) matrix.value.p[j] = {h(rnd), h(rnd)};
+    t::Timing time;
+    std::vector<Mueller> result(c.theta.size());
+    t::average(matrix, c, time, result);
+    double worst = 0.;
+    for (size_t a = 0; a < c.theta.size(); a++) {
+        auto ref = quadrature(c, matrix, c.theta[a] * pi / 180.);
+        for (int i = 0; i < 16; ++i) worst = std::max(worst, fabs(ref.m[i] - result[a].m[i]) / ref.m[0]);
+    }
+    std::cout << "T-matrix mean vs direct SO(3) quadrature " << worst << "\n";
+    check(worst < 2.e-12, "wrong scattering-plane convention or orientation weights");
+}
+static void orthogonality() {
+    int L = 12;
+    t::Rule rule(L + 1);
+    auto b = t::table(L, rule.angle);
+    for (auto i : t::modes(L))
+        for (auto j : t::modes(L)) {
+            if (i.m != j.m) continue;
+            Z a{};
+            for (int k = 0; k <= L; k++) {
+                auto u = b[k * t::size(L) + i.id()].conj(), v = b[k * t::size(L) + j.id()];
+                a = a + (u.p * v.p + u.s * v.s) * (rule.weight[k] * 2. * pi);
+            }
+            check(fabs(a.r - double(i.id() == j.id())) < 1.e-12 && fabs(a.i) < 1.e-12, "harmonic norm");
+        }
+}
+int main() {
+    orthogonality();
+    mean();
+}
