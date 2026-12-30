@@ -30,6 +30,10 @@ struct Device {
     bool pool = false;
 #endif
     size_t reserved = 0, peak = 0, budget = std::numeric_limits<size_t>::max();
+    // A worker draws from the parent's budget rather than probing the
+    // host again or claiming its own share of all available memory.
+    struct HostWorker {};
+    explicit Device(HostWorker) : cpu(true), budget(0) {}
     explicit Device(bool host) : cpu(host) {
         if (!cpu) {
 #ifdef __CUDACC__

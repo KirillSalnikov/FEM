@@ -46,6 +46,28 @@ def compare(lhs, rhs):
     return worst
 
 
+def parallel_incidence(cpu):
+    # Exercise the multi-lane path with an uneven final group, including
+    # a shared detector, a singleton pole and the host visibility solver.
+    with tempfile.TemporaryDirectory() as work:
+        plan = Path(work) / "directions.csv"
+        plan.write_text("theta_deg,N_level0,N_level1,N_level2,phi_points\n" +
+                        "".join(f"{angle},16,8,4,8\n" for angle in [0, 27, 176, 179.99, 180]))
+        opts = ["--ka", 1000, "--ri", 1.3116, 0, "--orientation-plan", plan,
+                "--depth", 8, "--low-depth", 4, "--mid-depth", 7, "--fast"]
+        for shape in [("--scice-column", "--pair-control", 16),
+                      ("--mu", .8, "--diameter", .7),
+                      ("--particle-file", "examples/meshes/cube.particle", "--mirror-control")]:
+            base, ref, _ = run(cpu, *opts, *shape, "--threads", 1, "--batch", 1)
+            require(base["cpu_lanes"] == 1, "serial budget")
+            for args in [("--threads", 3), ("--threads", 2, "--batch", 1)]:
+                meta, rows, _ = run(cpu, *opts, *shape, *args)
+                require((meta["cpu_lanes"] > 1) == (len(args) == 2), "parallel lane selection")
+                require(all(meta[k] == base[k] for k in ("traced", "modes", "tir", "depth", "at_limit")),
+                        "incidence scheduling changed the traced paths")
+                require(compare(rows, ref) < 3e-11, "incidence scheduling drift")
+
+
 def pair_control(*binaries):
     # With matching prefixes, an extra pilot on the intermediate level
     # must cancel exactly. Keep the two pilots' flux thresholds identical.
@@ -763,6 +785,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    parallel_incidence(cpu)
     pair_control(*sys.argv[1:])
     tir_orbits(*sys.argv[1:])
     transition(*sys.argv[1:])

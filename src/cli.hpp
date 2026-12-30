@@ -109,7 +109,7 @@ Transport and output
   --tir-cycles auto|on|off  chain deep reflections, using six-bounce powers
                            (projected solid prism with whole caps only)
   --batch N                maximum number of simultaneous incidences
-  --threads N              CPU diffraction workers (default OpenMP settings)
+  --threads N              CPU workers for transport and diffraction (OpenMP)
   --output PATH            directory or .csv file (default mueller.csv)
   --jones                  also write complex amplitudes for a single plane
   --dimensionless          write kF and k^2 M instead of F [um] and M [um^2/sr]

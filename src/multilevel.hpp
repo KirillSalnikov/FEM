@@ -6,6 +6,9 @@
 #include "checkpoint.hpp"
 #include "pair_average.hpp"
 #include <chrono>
+#include <exception>
+#include <memory>
+#include <numeric>
 #include <iomanip>
 #include <omp.h>
 
@@ -83,50 +86,158 @@ class Integrator {
     std::vector<Record> rows;
     Buffer<Mode> data;
 
-    // Host reference for small plans. Keep the angles and normalization
-    // identical, using FP64 for both the aperture and the coherent sum.
+    int hostLanes = 1;
+
+    // Budget one buffer set per incidence. Large unscreened fans and
+    // nonconvex surfaces require more headroom than a clipped prism.
+    int parallelCount(int nodes, int angles, const Level& level) const {
+        if (!d.cpu || c.batch || angles > 256 || omp_get_max_threads() < 2) return 1;
+        size_t mib = usePrism() ? 64 : 128;
+        if (!level.flux || !level.aperture) mib = std::max(mib, std::min<size_t>(2048, 2ull * level.depth));
+        size_t capacity = (d.budget - d.reserved) / ((mib << 20) + angles * sizeof(Mueller));
+        const int group = usePrism() ? 8 : 4;
+        return std::min(
+            {nodes, group * std::min(128, omp_get_max_threads()), int(std::min<size_t>(128, capacity))});
+    }
+    int transport(Device& target, const Level& level, const std::vector<Light>& lights, const Light* sun,
+                  Buffer<Mode>& result, Transport& block, int cycles, bool fine) const {
+        int count = int(lights.size());
+        int n = c.mesh.present() ? importedTransport(c, target, model, lights, sun, level, result, block)
+                : usePrism() ? prism(target, model, sun, count, level.depth, c.tau, result, block, level.flux,
+                                     level.aperture, faces, pilot(c), cycles)
+                             : propagate(target, model, sun, count, level.depth, c.tau, true, result, block,
+                                         level.flux);
+        if (fine && c.automatic && block.remaining)
+            throw std::runtime_error("unresolved transport at --max-depth, raise it or specify --depth");
+        return n;
+    }
+    // Build the azimuth CDF once per (incidence, detector ring).
+    void hostRay(const Radiation& job, int first, int end, const Light& sun, const Rotation& rot,
+                 const MirrorControl& cv, double deg, Mueller& dest) const {
+        const double scale = kH * kH / (4. * pi) * units;
+        int nphi = deg == 0. || deg == 180. ? 1 : c.azimuths;
+        double theta = deg * pi / 180., ct = cos(theta), st = sin(theta), offset = atan2(rot.s, rot.c);
+        AzimuthProposal::Distribution distribution;
+        if (c.prismFocus) distribution.setup(azimuth, sun, ct, st, 0.);
+        for (int p = 0; p < nphi; ++p) {
+            double phi = offset + 2. * pi * p / nphi;
+            double cp = cos(phi), sp = sin(phi);
+            double w = c.prismFocus ? distribution.draw(.5 + atan2(sp, cp) / (2. * pi), cp, sp) : 1.;
+            Vec u = sun.axes.p * cp + sun.axes.s * sp, v = sun.axes.s * cp - sun.axes.p * sp;
+            Detector det{sun.d * ct + u * st, {u * ct - sun.d * st, v}, cp, sp};
+            Jones a = job.integrate(first, end, det);
+            auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
+            if (cv.gain > 0.) cv.remove(m, sun.d, det.d, scale * scale);
+            for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * (rot.weight * w) / nphi;
+        }
+        if (cv.gain > 0.) cv.restore(dest, scale * scale);
+    }
     void integrateHost(int level, const FarField& far, const std::vector<int>& ids,
                        const std::vector<Light>& sun, const std::vector<Rotation>& rot, Mueller* sums) const {
         int nt = int(ids.size());
         Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
 #pragma omp parallel for schedule(dynamic)
         for (int j = 0; j < nt; ++j) {
-            double theta = c.theta[ids[j]] * pi / 180.;
             std::vector<MirrorFacet> facets;
-            const MirrorControl cv = mirror(level, ids[j], facets);
-            const double scale = kH * kH / (4. * pi) * units;
-            const int count = (c.theta[ids[j]] == 0. || c.theta[ids[j]] == 180.) ? 1 : c.azimuths;
-            for (size_t i = 0; i < sun.size(); ++i) {
-                const auto& r = rot[i];
-                auto& dest = sums[r.replica * nt + j];
-                for (int p = 0; p < count; ++p) {
-                    double phi = atan2(r.s, r.c) + 2 * pi * p / count;
-                    double cp = cos(phi), sp = sin(phi);
-                    double w = azimuth(sun[i], cos(theta), sin(theta), cp, sp);
-                    Detector det = Detector::make(sun[i], theta, c.prismFocus ? atan2(sp, cp) : phi);
-                    Jones a = job.integrate(far.begin[i], far.begin[i + 1], det);
-                    auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
-                    if (cv.gain > 0.) cv.remove(m, sun[i].d, det.d, scale * scale);
-                    for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * (r.weight * w) / count;
-                }
-                if (cv.gain > 0.) cv.restore(dest, scale * scale);
-            }
+            auto cv = mirror(level, ids[j], facets);
+            for (size_t i = 0; i < sun.size(); ++i)
+                hostRay(job, far.begin[i], far.begin[i + 1], sun[i], rot[i], cv, c.theta[ids[j]],
+                        sums[rot[i].replica * nt + j]);
         }
     }
-
-    void extend(int id, int first, int end, const std::vector<int>& ids) {
+    struct Lane {
+        Device host{Device::HostWorker{}};
+        Buffer<Mode> data{host};
+        int size = 0;
+        Transport tr;
+        std::unique_ptr<FarField> far;
+        std::vector<Light> sun{Light(0., 0.)};
+        Rotation rot;
+    };
+    template <class F> static void distribute(int tasks, int threads, F job) {
+        std::exception_ptr error;
+#pragma omp parallel for num_threads(threads) schedule(dynamic)
+        for (int i = 0; i < tasks; ++i) {
+            try {
+                job(i);
+            } catch (...) {
+#pragma omp critical(eik_host_error)
+                {
+                    if (!error) error = std::current_exception();
+                }
+            }
+        }
+        if (error) std::rethrow_exception(error);
+    }
+    // A single angle does not expose enough independent work on the CPU.
+    // Run distinct incidences in separate buffers and reduce each replica
+    // in the original order. Keep the usual wall timers for all stages.
+    void parallelHost(const Lattice& rule, int id, int first, int end, const std::vector<int>& ids,
+                      int cycles, bool fine, Mueller* sums, int lanes) {
         const Level& level = levels[id];
-        Lattice rule = lattice;
-        const bool back = c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.;
-        if (back) rule.focusBackscatter(kH, c.diameter);
-        // Long, nearly horizontal orbits cluster at the exact backscatter
-        // pole. Elsewhere divergent chains cost more than they save on CUDA.
-        int cycles = c.tirCycles < 0 ? int(d.cpu || back) : c.tirCycles;
-        const bool fine = id == (c.restore ? 3 : 2);
         int nt = int(ids.size());
-        Buffer<Mueller> sums(d, nt * shifts);
-        sums.clear();
+        std::vector<MirrorControl> controls(nt);
+        std::vector<std::vector<MirrorFacet>> facets(nt);
+        for (int j = 0; j < nt; ++j) controls[j] = mirror(id, ids[j], facets[j]);
+        const int threads = std::min(lanes, omp_get_max_threads());
+        Buffer<Mueller> partial(d, nt * lanes);
+        std::vector<Lane> lane(lanes);
+        for (auto& a : lane) a.host.budget = (d.budget - d.reserved) / lanes;
+        std::vector<int> order(lanes);
+        hostLanes = std::max(hostLanes, lanes);
+        for (int begin = first * shifts; begin < end * shifts; begin += lanes) {
+            int n = std::min(lanes, end * shifts - begin);
+            auto start = Clock::now();
+            distribute(n, threads, [&](int i) {
+                auto& a = lane[i];
+                rule.sample(a.sun[0], a.rot, (begin + i) / shifts, (begin + i) % shifts);
+                a.tr = {};
+                a.size = transport(a.host, level, a.sun, a.sun.data(), a.data, a.tr, cycles, fine);
+            });
+            for (int i = 0; i < n; ++i) accumulate(stats, lane[i].tr, fine);
+            traced += n;
+            times.transport += ms(start);
+            start = Clock::now();
+            distribute(n, threads, [&](int i) {
+                auto& a = lane[i];
+                a.far = std::make_unique<FarField>(
+                    a.host, model, a.data, a.size, 1, c.projected ? a.tr.lastDirect : 0, level.aperture,
+                    usePrism() || (c.mesh.present() && c.projected), a.sun.data(), int(c.mesh.screen.size()));
+            });
+            times.prepare += ms(start);
+            start = Clock::now();
+            std::iota(order.begin(), order.begin() + n, 0);
+            std::sort(order.begin(), order.begin() + n,
+                      [&](int a, int b) { return lane[a].far->begin[1] > lane[b].far->begin[1]; });
+            distribute(n * nt, threads, [&](int k) {
+                int j = k % nt, i = order[k / nt];
+                auto& a = lane[i];
+                const auto& f = *a.far;
+                Radiation job{f.shape, f.rows, f.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
+                Mueller sum{};
+                hostRay(job, f.begin[0], f.begin[1], a.sun[0], a.rot, controls[j], c.theta[ids[j]], sum);
+                partial.p[i * nt + j] = sum;
+            });
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < nt; ++j) {
+                    auto& dst = sums[lane[i].rot.replica * nt + j];
+                    for (int e = 0; e < 16; ++e) dst.m[e] += partial.p[i * nt + j].m[e];
+                }
+                lane[i].far.reset();
+            }
+            times.diffraction += ms(start);
+        }
+        // Sum the individual high-water marks. This bounds concurrent
+        // buffer use even when the longest paths occur in different waves.
+        size_t peak = d.reserved;
+        for (auto& a : lane) peak += a.host.peak;
+        d.peak = std::max(d.peak, peak);
+    }
+    void integrateBatches(const Lattice& rule, int id, int first, int end, const std::vector<int>& ids,
+                          int cycles, bool fine, Buffer<Mueller>& sums) {
+        const Level& level = levels[id];
 #ifdef __CUDACC__
+        int nt = int(ids.size());
         Buffer<MirrorFacet> buf(d);
         std::vector<MirrorFacet> facets, active;
         std::vector<View> views;
@@ -160,13 +271,7 @@ class Integrator {
             Buffer<Light> sun(d, count);
             sun.set(lights.data());
             Transport block;
-            int n = c.mesh.present() ? importedTransport(c, d, model, lights, sun.p, level, data, block)
-                    : usePrism() ? prism(d, model, sun.p, count, level.depth, c.tau, data, block, level.flux,
-                                         level.aperture, faces, pilot(c), cycles)
-                                 : propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block,
-                                             level.flux);
-            if (fine && c.automatic && block.remaining)
-                throw std::runtime_error("unresolved transport at --max-depth, raise it or specify --depth");
+            int n = transport(d, level, lights, sun.p, data, block, cycles, fine);
             accumulate(stats, block, fine);
             traced += count;
             times.transport += ms(start);
@@ -189,6 +294,24 @@ class Integrator {
 #endif
             times.diffraction += ms(start);
         }
+    }
+    void extend(int id, int first, int end, const std::vector<int>& ids) {
+        const Level& level = levels[id];
+        Lattice rule = lattice;
+        const bool back = c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.;
+        if (back) rule.focusBackscatter(kH, c.diameter);
+        // Long, nearly horizontal orbits cluster at the exact backscatter
+        // pole. Elsewhere divergent chains cost more than they save on CUDA.
+        int cycles = c.tirCycles < 0 ? int(d.cpu || back) : c.tirCycles;
+        const bool fine = id == (c.restore ? 3 : 2);
+        int nt = int(ids.size());
+        Buffer<Mueller> sums(d, nt * shifts);
+        sums.clear();
+        int lanes = parallelCount((end - first) * shifts, nt, level);
+        if (lanes > 1)
+            parallelHost(rule, id, first, end, ids, cycles, fine, sums.p, lanes);
+        else
+            integrateBatches(rule, id, first, end, ids, cycles, fine, sums);
         std::vector<Mueller> result(sums.size);
         sums.get(result.data(), sums.size);
         for (int j = 0; j < nt; ++j)
@@ -547,6 +670,7 @@ class Integrator {
             << (c.restore ? 4
                 : c.three ? 3
                           : 2);
+        if (d.cpu) out << ",\"cpu_lanes\":" << hostLanes;
         if (c.pairBins)
             out << ",\"pair_bins\":" << c.pairBins << ",\"pair_depth\":" << c.pairDepth
                 << ",\"pair_fine_depth\":" << c.pairFineDepth
