@@ -1,6 +1,7 @@
 #pragma once
 #include "cli.hpp"
 #include "lattice.hpp"
+#include "depth_check.hpp"
 #include "prism.cuh"
 #include "occlusion.cuh"
 #include "checkpoint.hpp"
@@ -634,7 +635,89 @@ class Integrator {
             if (!next) break;
         }
     }
+    std::vector<DepthTrial> depthTrials;
+    double depthWorst = 0., depthMs = 0.;
+    long long checkedIncidences = 0;
+    unsigned checkSeed() const { return unsigned(c.seed) ^ 0x40000000u; }
+    bool depthPassed() const { return !depthTrials.empty() && depthWorst <= c.depthTolerance; }
+
+    // Only the finest physical model is repeated at the check depths.
+    // Every depth uses the same independent incidences, azimuths, pilot
+    // and weights. Thus the pilot cancels even with unequal sample counts
+    // in the original multilevel estimate.
+    void checkDepth(const std::vector<Mueller>& baseline) {
+        if (c.depthChecks.empty()) return;
+        const auto start = Clock::now();
+        const int id = c.restore ? 3 : 2;
+        const auto plan = levels[id];
+        const auto original = stats;
+        const auto earlier = traced;
+        auto mainRows = std::move(rows);
+        auto previousLattice = lattice;
+        lattice = Lattice(checkSeed(), 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus,
+                          c.mbsLattice, c.extendedLattice, c.domain, c.owen);
+        const int n = c.depthSamples;
+        std::vector<Counts> targets(baseline.size(), Counts{n, n, n, n});
+        std::vector<Replicas> first, last;
+        int previous = c.depth;
+        auto compare = [&](int from, int to, const std::vector<Replicas>& x, const std::vector<Replicas>& y) {
+            DepthTrial test{from, to, {}};
+            double error = 0.;
+            for (size_t j = 0; j < baseline.size(); ++j) {
+                auto e = DepthContrast::paired(baseline[j], x[j], y[j], n);
+                error = std::max(error, e.bound());
+                test.rows.push_back(e);
+            }
+            depthWorst = std::max(depthWorst, error);
+            std::cerr << "Depth " << from << " -> " << to << " | max paired change + radius " << error * 100.
+                      << "%\n";
+            depthTrials.push_back(std::move(test));
+        };
+        auto evaluate = [&](int depth) {
+            levels[id].depth = depth;
+            if (c.mesh.present() && !d.cpu && !c.batch && depth > 8)
+                levels[id].batch = std::min(plan.batch, 32);
+            rows.clear();
+            rows.resize(baseline.size());
+            fill(id, targets);
+            std::vector<Replicas> samples;
+            samples.reserve(rows.size());
+            for (const auto& row : rows) samples.push_back(row.prefix[id].at(n));
+            return samples;
+        };
+        first = evaluate(c.depth);
+        for (int next : c.depthChecks) {
+            auto values = evaluate(next);
+            compare(c.depth, next, first, values);
+            if (!last.empty()) compare(previous, next, last, values);
+            last = std::move(values);
+            previous = next;
+        }
+        // Keep the checkpoint, reported depth cap and output rows at D.
+        // Times still include all checks, with their own subtotal.
+        stats = original;
+        checkedIncidences = traced - earlier;
+        traced = earlier;
+        rows = std::move(mainRows);
+        lattice = std::move(previousLattice);
+        levels[id] = plan;
+        depthMs = ms(start);
+    }
+    void saveDepth() const {
+        if (depthTrials.empty()) return;
+        auto csv = file("_depth.csv");
+        csv << "from_depth,to_depth,theta_deg,worst_element,metric,abs_change,paired95,upper,passed\n";
+        for (const auto& trial : depthTrials)
+            for (size_t j = 0; j < trial.rows.size(); ++j) {
+                const auto& a = trial.rows[j];
+                csv << trial.from << ',' << trial.to << ',' << c.theta[j] << ",M" << a.element / 4 + 1
+                    << a.element % 4 + 1 << (a.ratio ? ",ratio_linearised," : ",scaled,") << a.change << ','
+                    << a.radius << ',' << a.bound() << ',' << int(a.bound() <= c.depthTolerance) << '\n';
+            }
+        csv.close();
+    }
     void save() const {
+        saveDepth();
         auto plan = file("_plan.csv");
         plan << "theta_deg,N_level0,N_level1" << (c.three ? ",N_level2" : "")
              << (c.restore ? ",N_level3" : "") << ",phi_points\n";
@@ -718,8 +801,24 @@ class Integrator {
         if (!c.state.empty())
             out << ",\"previous_traced\":" << priorTraced << ",\"previous_at_limit\":" << priorLimit
                 << ",\"integration_cumulative_ms\":" << priorMs + integratedMs;
+        const bool passed = worst <= c.target;
+        out << ",\"convergence_scope\":\""
+            << (c.adaptive ? "orientation" : "fixed_plan")
+            << (!depthTrials.empty() ? "_and_depth_probes" : c.automatic ? "_and_exhaustion" : "_only")
+            << "\",\"depth_status\":\""
+            << (!depthTrials.empty() ? (depthPassed() ? "passed" : "unresolved")
+                : c.automatic        ? "exhausted"
+                                     : "unchecked")
+            << "\",\"depth_checked\":" << (!depthTrials.empty() ? "true" : "false");
+        if (!depthTrials.empty())
+            out << ",\"depth_passed\":" << (depthPassed() ? "true" : "false")
+                << ",\"depth_seed\":" << checkSeed() << ",\"depth_samples\":" << c.depthSamples
+                << ",\"depth_traced\":" << checkedIncidences << ",\"depth_check_ms\":" << depthMs
+                << ",\"depth_rtol\":" << c.depthTolerance << ",\"depth_upper\":" << depthWorst
+                << ",\"depth_max_checked\":" << c.depthChecks.back();
         if (c.adaptive)
-            out << ",\"rtol\":" << c.target << ",\"converged\":" << (worst <= c.target ? "true" : "false");
+            out << ",\"rtol\":" << c.target << ",\"orientation_converged\":" << (passed ? "true" : "false")
+                << ",\"converged\":" << (passed && (depthTrials.empty() || depthPassed()) ? "true" : "false");
     }
 };
 } // namespace eik

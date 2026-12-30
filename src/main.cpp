@@ -200,6 +200,7 @@ int run(const Config& c) {
     if (c.multilevel() && shape.n != 1.) {
         integration.emplace(c, d, shape, body.p, stats, t, batch);
         integration->integrate(out.sums);
+        integration->checkDepth(out.sums);
     } else
         compute(c, d, shape, body.p, batch, out, stats, t);
     out.write();
@@ -261,7 +262,9 @@ int run(const Config& c) {
               << ",\"peak_buffers_MiB\":" << double(d.peak) / 1048576. << ",\"startup_ms\":" << init
               << ",\"transport_ms\":" << t.transport << ",\"prepare_ms\":" << t.prepare
               << ",\"diffraction_ms\":" << t.diffraction << ",\"total_ms\":" << ms(start) << "}\n";
-    return c.adaptive && integration && integration->worst > c.target ? 3 : 0;
+    if (c.adaptive && integration && integration->worst > c.target) return 3;
+    if (integration && !c.depthChecks.empty() && !integration->depthPassed()) return 4;
+    return 0;
 }
 } // namespace eik
 int main(int argc, char** argv) try {

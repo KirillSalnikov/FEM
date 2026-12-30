@@ -63,6 +63,10 @@ Transition matrix (one size, default projected, depth 8)
 
 Isotropic orientation integration (one size, default projected, depth 24)
   --fullauto               adapt sample counts for each requested theta
+  --depth-check auto|D1,D2  independent paired check above a fixed depth D
+                            (auto: about 1.25 D and 2 D, at least D+8)
+  --depth-samples N         paired incidences per shift (default 128, dyadic)
+  --depth-rtol R            depth tolerance as a fraction of M11 (default --rtol)
   --min-plan FILE          minimum dyadic counts by angle in --fullauto (also --resume)
   --rtol R                 pointwise statistical target (0.01 means 1 percent)
   --max-orientations N     limit per shift, power of two (131072)
@@ -101,6 +105,9 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --phi-points P           power of two (64, or from the plan)
   A plan fixes the grid. It does not certify the target. An adaptive run
   reaching its sample cap without converging writes diagnostics and exits 3.
+  A fixed depth alone tests orientation convergence only. --depth-check
+  compares paired results at deeper truncations, writes _depth.csv and
+  returns 4 for an unresolved depth if the orientation test passed.
 
 Transport and output
   --diffraction surface    equivalent currents on physical facets (default)
@@ -164,6 +171,9 @@ struct Config {
     bool adaptive = false, saveReplicas = false, focus = false;
     int maxSamples = 131072, lowDepth = 4, minRestored = 0;
     int pairBins = 0, pairDepth = -1, pairFineDepth = -1;
+    int depthSamples = 128;
+    std::vector<int> depthChecks;
+    double depthTolerance = 0.;
     int pairCorners = -1, pairSlices = -1;
     int fanSlices() const {
         if (!cornerPairs() || std::max(pairDepth, pairFineDepth) < 4) return 0;
@@ -249,6 +259,8 @@ struct Config {
     std::filesystem::path state;
     std::filesystem::path output = "mueller.csv";
     explicit Config(int argc, char** argv) {
+        std::string depthProbe;
+        bool depthParams = false, explicitDepthTolerance = false;
         bool explicitModel = false, explicitDepth = false, phiSet = false, controlFlux = false,
              controlArea = false, autoSetting = false, mlSetting = false, azimuthSet = false;
         std::string sampling = "auto", caps = "auto", panelMode;
@@ -419,6 +431,20 @@ struct Config {
                 explicitDepth = true;
                 automatic = v == "auto" && k == "--depth";
                 if (!automatic) depth = integer(v, 0, 8192);
+            } else if (k == "--depth-check") {
+                mlSetting = true;
+                depthProbe = next();
+                if (depthProbe.empty())
+                    throw std::invalid_argument("expected auto or a list of deeper levels");
+            } else if (k == "--depth-samples") {
+                depthParams = true;
+                depthSamples = integer(next(), 1, 1 << 20);
+                if (!powerOfTwo(depthSamples)) throw std::invalid_argument("expected dyadic --depth-samples");
+            } else if (k == "--depth-rtol") {
+                depthParams = explicitDepthTolerance = true;
+                depthTolerance = real();
+                if (!(depthTolerance > 0. && depthTolerance < 1.))
+                    throw std::invalid_argument("expected 0 < --depth-rtol < 1");
             } else if (k == "--max-depth") {
                 cap = true;
                 depth = integer(next(), 1, 8192);
@@ -674,6 +700,31 @@ struct Config {
         if (!explicitCutoff && sweep) tau = 1.e-7;
         if (!cpu && threads) throw std::invalid_argument("--threads requires --backend cpu");
         if (particle && ratio) throw std::invalid_argument("choose --particle or --diameter and --mu");
+        if (depthParams && depthProbe.empty())
+            throw std::invalid_argument("depth sampling settings require --depth-check");
+        if (!depthProbe.empty()) {
+            if (!multilevel() || automatic || n == 1.)
+                throw std::invalid_argument("--depth-check requires a nontransparent --fullauto or "
+                                            "--orientation-plan calculation at a fixed depth");
+            if (!explicitDepthTolerance) depthTolerance = target;
+            if (depthProbe == "auto") {
+                depthChecks = {depth + std::max(1, (depth + 3) / 4), std::max(depth + 8, 2 * depth)};
+            } else {
+                for (size_t pos = 0;;) {
+                    const auto end = depthProbe.find(',', pos);
+                    int nextDepth = integer(depthProbe.substr(pos, end - pos), 1, 8192);
+                    if (nextDepth <= (depthChecks.empty() ? depth : depthChecks.back()))
+                        throw std::invalid_argument("check depths must increase above --depth");
+                    depthChecks.push_back(nextDepth);
+                    if (end == std::string::npos) break;
+                    pos = end + 1;
+                }
+            }
+            if (depthChecks.size() < 2 || depthChecks.size() > 8 || depthChecks.back() > 8192 ||
+                depthChecks.back() < depth + std::max(2, (depth + 1) / 2))
+                throw std::invalid_argument("use 2 to 8 depths up to 8192, ending at least "
+                                            "max(2,ceil(depth/2)) above --depth");
+        }
         if (cap && !automatic) throw std::invalid_argument("--max-depth requires automatic depth");
         if (lambda <= 0. || tau < 0. || tau >= 1.)
             throw std::invalid_argument("require wavelength > 0 and cutoff in [0,1)");

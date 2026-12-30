@@ -95,6 +95,46 @@ def parallel_incidence(cpu):
                 require(compare(rows, ref) < 3e-11, "incidence scheduling drift")
 
 
+def depth_probe(*binaries):
+    with tempfile.TemporaryDirectory() as work:
+        plan = Path(work) / "short.csv"
+        plan.write_text("theta_deg,N_level0,N_level1,phi_points\n90,4,4,4\n180,4,4,4\n")
+        common = ["--ka", 10, "--mu", 0, "--depth", 4, "--orientation-plan", plan,
+                  "--precision", "double", "--seed", 711]
+        for j, binary in enumerate(binaries):
+            base, before, _ = run(binary, *common)
+            require(base["depth_status"] == "unchecked" and not base["depth_checked"], "unchecked depth")
+            out = Path(work) / "verified.csv"
+            cmd = [binary, *map(str, common), "--output", str(out), "--depth-check", "auto",
+                   "--depth-samples", "4", "--depth-rtol", "1e-12"]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            require(result.returncode == 4, "failed depth checks must return 4 " + result.stderr)
+            info = json.loads(result.stdout)
+            require(info["depth_checked"] and not info["depth_passed"] and
+                    info["depth_status"] == "unresolved", "ignored depth probe")
+            require(info["depth_cap"] == 4 and info["depth_max_checked"] == 12 and
+                    info["depth_seed"] != info["seed"] and info["depth_traced"] == 3*4*8,
+                    "paired incidence counts or seed")
+            require(info["traced"] == base["traced"] and compare(table(out), before) < 1e-8,
+                    "depth verification changed the base result")
+            with out.with_name("verified_depth.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            require(len(rows) == 6 and
+                    {(x["from_depth"], x["to_depth"]) for x in rows} == {("4","5"),("4","12"),("5","12")},
+                    "missing near or far comparison")
+            worst = max(float(r["upper"]) for r in rows)
+            require(math.isclose(worst, info["depth_upper"], rel_tol=1e-12), "wrong upper bound")
+            if j == 0:
+                reference = worst
+            else:
+                require(abs(worst-reference) < 2e-7, "depth checks CPU/CUDA")
+        for extra in [("--depth-check", "5"), ("--depth-check", "4,10"),
+                      ("--depth-check", "6,5"), ("--depth-check", "auto", "--depth-samples", 3),
+                      ("--depth-rtol", .1)]:
+            run(binaries[0], *common, *extra, fail=True)
+        run(binaries[0], "--ka", 200, "--depth-check", "auto", fail=True)
+
+
 def pair_control(*binaries):
     # With matching prefixes, an extra pilot on the intermediate level
     # must cancel exactly. Keep the two pilots' flux thresholds identical.
@@ -904,6 +944,7 @@ def main():
     rosette(*sys.argv[1:])
     parallel_incidence(cpu)
     pair_control(*sys.argv[1:])
+    depth_probe(*sys.argv[1:])
     tir_orbits(*sys.argv[1:])
     transition(*sys.argv[1:])
     meshes(*sys.argv[1:])
