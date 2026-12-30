@@ -95,7 +95,7 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
                 throw std::runtime_error("unresolved transport in T-matrix, raise --max-depth");
             accumulate(stats, trace, true);
             FarField far(d, model, data, k, n, c.projected ? trace.lastDirect : 0, c.minAperture,
-                         c.projected && (c.mesh.present() || c.wholeCaps));
+                         c.projected && (c.mesh.present() || c.wholeCaps), sun.p, int(c.mesh.screen.size()));
             far.result.resize(n * width);
             if (d.cpu) {
                 Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};

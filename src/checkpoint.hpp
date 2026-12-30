@@ -19,6 +19,7 @@ inline std::string runIdentity(const Config& c) {
             s << ' ' << f.tri;
         }
     }
+    if (c.shadow == "convex-hull") s << "-h";
     if (c.extendedLattice) s << "-e";
     if (c.mirrorControl) s << "-m";
     if (c.individual) s << "-i";

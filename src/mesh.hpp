@@ -17,7 +17,7 @@ namespace eik {
 struct Mesh {
     using Polygon = std::vector<int>;
     using Key = std::array<long long, 3>;
-    std::vector<Face> panels;
+    std::vector<Face> panels, screen;
     double length = 0., req = 0.;
     int components = 0, order = 1, polygonCount = 0;
     bool convex = true, horizontal = false, vertical = false;
@@ -222,7 +222,7 @@ struct Mesh {
             }
         }
     }
-    void panel(Vec a, Vec b, Vec c, bool tri) {
+    static Face facet(Vec a, Vec b, Vec c, bool tri) {
         Face f{};
         f.a = a;
         f.u = b - a;
@@ -235,12 +235,84 @@ struct Mesh {
         f.tri = tri;
         f.area = sqrt(norm2(cr)) * (tri ? .5 : 1.);
         f.hull = true;
+        return f;
+    }
+    void panel(Vec a, Vec b, Vec c, bool tri) {
+        Face f = facet(a, b, c, tri);
         for (Vec x : vertices)
             if (dot(x - f.a, f.n) > 2.e-10) {
                 f.hull = convex = false;
                 break;
             }
         panels.push_back(f);
+    }
+    // Projection commutes with the convex hull. Build it only once for
+    // the optional MBS shadow convention. The front chart then covers
+    // the projected polygon exactly once at every incidence. Rays, volume
+    // and symmetry are still those of the original, possibly concave mesh.
+    void makeScreen() {
+        using Edge = std::pair<int, int>;
+        struct Triangle {
+            int a, b, c;
+            Face f;
+        };
+        auto best = [&](auto score) {
+            double top = 0.;
+            int index = -1;
+            for (int i = 0; i < int(vertices.size()); ++i) {
+                double d = score(vertices[i]);
+                if (d > top) {
+                    top = d;
+                    index = i;
+                }
+            }
+            require(index >= 0, "cannot make a 3D shadow hull");
+            return index;
+        };
+        const auto& v = vertices;
+        int a = 0;
+        int b = best([&](Vec p) { return norm2(p - v[a]); });
+        int c = best([&](Vec p) { return norm2(cross(v[b] - v[a], p - v[a])); });
+        Vec k = cross(v[b] - v[a], v[c] - v[a]);
+        int d = best([&](Vec p) { return fabs(dot(k, p - v[a])); });
+        Vec center = (v[a] + v[b] + v[c] + v[d]) * .25;
+        std::vector<Triangle> skin;
+        auto insert = [&](int i, int j, int h) {
+            if (dot(cross(v[j] - v[i], v[h] - v[i]), center - v[i]) > 0.) std::swap(i, j);
+            skin.push_back({i, j, h, facet(v[i], v[j], v[h], true)});
+        };
+        insert(a, b, c);
+        insert(a, b, d);
+        insert(a, c, d);
+        insert(b, c, d);
+        for (int i = 0; i < int(v.size()); ++i) {
+            if (i == a || i == b || i == c || i == d) continue;
+            std::set<Edge> rim;
+            auto edge = [&](int j, int h) {
+                if (!rim.erase({h, j})) require(rim.emplace(j, h).second, "invalid shadow horizon");
+            };
+            auto front = [&](const Triangle& t) {
+                if (dot(v[i] - t.f.a, t.f.n) <= 2.e-12) return false;
+                edge(t.a, t.b);
+                edge(t.b, t.c);
+                edge(t.c, t.a);
+                return true;
+            };
+            skin.erase(std::remove_if(skin.begin(), skin.end(), front), skin.end());
+            for (auto [j, h] : rim) insert(j, h, i);
+        }
+        // Reject a cracked or nonconvex screen instead of silently radiating
+        // a multiply covered (or missing) part of the projected area.
+        std::set<Edge> edges;
+        for (const auto& t : skin) {
+            require(edges.emplace(t.a, t.b).second && edges.emplace(t.b, t.c).second &&
+                        edges.emplace(t.c, t.a).second,
+                    "overlapping shadow triangles");
+            for (Vec p : v) require(dot(p - t.f.a, t.f.n) < 2.e-10, "degenerate shadow hull");
+            screen.push_back(t.f);
+        }
+        for (auto [i, j] : edges) require(edges.count({j, i}), "open shadow hull");
+        require(!screen.empty() && screen.size() <= size_t(INT_MAX / 8192), "invalid shadow panel count");
     }
     void splitFace(const Polygon& poly) {
         std::vector<Vec> p;
@@ -284,7 +356,7 @@ struct Mesh {
     }
 
   public:
-    static Mesh load(const std::filesystem::path& path, bool obj) {
+    static Mesh load(const std::filesystem::path& path, bool obj, bool hullShadow = false) {
         Mesh m;
         m.parse(path, obj);
         m.normalize();
@@ -294,6 +366,7 @@ struct Mesh {
         m.polygonCount = int(m.polygons.size());
         for (const auto& p : m.polygons) m.splitFace(p);
         require(m.panels.size() <= size_t(INT_MAX / 8192), "too many panels for the orientation batch");
+        if (hullShadow && !m.convex) m.makeScreen();
         m.vertices.clear();
         m.polygons.clear();
         m.ids.clear();

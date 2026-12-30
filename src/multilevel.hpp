@@ -141,7 +141,7 @@ class Integrator {
             times.transport += ms(start);
             start = Clock::now();
             FarField far(d, model, data, n, count, c.projected ? block.lastDirect : 0, level.aperture,
-                         usePrism() || (c.mesh.present() && c.projected));
+                         usePrism() || (c.mesh.present() && c.projected), sun.p, int(c.mesh.screen.size()));
             d.sync();
             times.prepare += ms(start);
             start = Clock::now();

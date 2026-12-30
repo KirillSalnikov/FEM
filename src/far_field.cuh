@@ -41,6 +41,27 @@ struct Project {
         }
     }
 };
+// Optional convex-hull aperture for imported geometries. Replace only
+// the radiating shadow prefix after all real rays have been transported.
+struct Screen {
+    const Shape* model;
+    const Light* lights;
+    Mode* rows;
+    int offset, direct, count, total;
+    EHD void operator()(int i) const {
+        if (i < direct) rows[i].panel = -1;
+        if (i >= total) return;
+        int pose = i / count;
+        const auto& f = model->facet(model->count + i % count);
+        const auto& l = lights[pose];
+        auto& m = rows[offset + i];
+        m.panel = -1;
+        if (dot(l.d, f.n) >= -1.e-12) return;
+        m.panel = pose * model->count;
+        m.wave = {l.d, 0., incident(l)};
+        m.support.full(1);
+    }
+};
 struct Histogram {
     const Shape* model;
     const Mode* mode;
@@ -56,18 +77,20 @@ struct PrepareSources {
     Source* dst;
     int projectedCount;
     int shadowPrefix;
+    int screenAt, screenCount;
     EHD void operator()(int i) const {
         const Mode& m = mode[i];
         if (m.panel < 0) return;
         int j = add(next + m.panel / model->count);
-        int face = m.panel % model->count;
+        const bool screen = screenCount && i >= screenAt;
+        int face = screen ? model->count + (i - screenAt) % screenCount : m.panel % model->count;
         const Wave& w = m.wave;
-        if (!projectedCount && !shadowPrefix) {
+        if (!projectedCount && !shadowPrefix && !screen) {
             dst[j] = source(*model, face, m.support, w.d, w.value, w.delay, i);
             return;
         }
         const auto& f = model->facet(face);
-        bool shadow = shadowPrefix ? i < shadowPrefix : i >= projectedCount;
+        bool shadow = screen || (shadowPrefix ? i < shadowPrefix : i >= projectedCount);
         double jac = f.jacobian() * (signed_area(m.support) < 0. ? -1. : 1.);
         if (shadow) jac *= -fabs(dot(w.d, f.n));
         Source a{{}, w.d, w.delay, jac, face, i, shadow};
@@ -138,10 +161,21 @@ struct FarField {
     double packedK = 0.;
 #endif
     FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount,
-             double minAperture = 0., bool projectedPrefix = false)
+             double minAperture = 0., bool projectedPrefix = false, const Light* sun = nullptr,
+             int screenCount = 0)
         : d(dev), shape(s), rows(data.p), begin(batch + 1), src(dev), tiles(dev), det(dev), result(dev) {
         int physical = n;
-        if (shadowCount && !projectedPrefix) {
+        if (screenCount) {
+            if (!projectedPrefix || !sun || shadowCount <= 0 || shadowCount > n)
+                throw std::logic_error("shadow hull requires projected mesh transport");
+            if (screenCount > (INT_MAX - n) / batch)
+                throw std::runtime_error("shadow screen too large, reduce --batch");
+            int extra = batch * screenCount;
+            data.grow(n + extra, n);
+            rows = data.p;
+            d.run(std::max(extra, shadowCount), Screen{s, sun, data.p, n, shadowCount, screenCount, extra});
+            n += extra;
+        } else if (shadowCount && !projectedPrefix) {
             data.grow(n + shadowCount, n);
             rows = data.p;
             Buffer<int> errors(d, 1);
@@ -159,7 +193,7 @@ struct FarField {
         src.resize(begin.back());
         cursor.set(begin.data());
         d.run(n, PrepareSources{shape, rows, cursor.p, src.p, shadowCount ? physical : 0,
-                                projectedPrefix ? shadowCount : 0});
+                                projectedPrefix ? shadowCount : 0, physical, screenCount});
         if (!d.cpu) {
             std::vector<Tile> jobs;
             constexpr int span = 64;

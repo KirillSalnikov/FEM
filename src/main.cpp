@@ -99,7 +99,7 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
         t.transport += ms(start);
         start = Clock::now();
         FarField far(d, s, rows, n, count, c.projected ? stats.lastDirect : 0, c.minAperture,
-                     c.mesh.present() && c.projected);
+                     c.mesh.present() && c.projected, sun.p, int(c.mesh.screen.size()));
         d.sync();
         t.prepare += ms(start);
         start = Clock::now();
@@ -160,9 +160,17 @@ int run(const Config& c) {
     if (!c.multilevel()) batch = std::min(batch, c.count);
     Output out(c);
     Buffer<Shape> body(d, 1);
-    Buffer<Face> panels(d, c.mesh.panels.size());
+    Buffer<Face> panels(d, c.mesh.panels.size() + c.mesh.screen.size());
     if (c.mesh.present()) {
-        panels.set(c.mesh.panels.data());
+        if (c.mesh.screen.empty())
+            panels.set(c.mesh.panels.data());
+        else {
+            // The screen lives outside [0,count). Only radiation can
+            // access these virtual panels. No intersection tests see them.
+            auto all = c.mesh.panels;
+            all.insert(all.end(), c.mesh.screen.begin(), c.mesh.screen.end());
+            panels.set(all.data());
+        }
         shape.attach(panels.p, int(c.mesh.panels.size()), c.mesh.req);
     }
     body.set(&shape);
@@ -198,6 +206,7 @@ int run(const Config& c) {
                   << ",\"diameter_um\":" << size.diameter;
     }
     if (c.mesh.present()) {
+        if (c.projected) std::cout << ",\"shadow\":\"" << c.shadow << "\"";
         std::cout << ",\"shape\":\"mesh\",\"faces\":" << c.mesh.polygonCount << ",\"panels\":" << shape.count
                   << ",\"components\":" << c.mesh.components << ",\"convex\":" << int(c.mesh.convex)
                   << ",\"host_fallback_batches\":" << stats.fallbackBatches

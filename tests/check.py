@@ -186,6 +186,28 @@ def meshes(cpu, gpu=None):
         if gpu:
             _, device, b = run(gpu, *opts, "--obj", file, "--jones")
             require(compare(a, b) < 1.e-7 and compare(fixed, device) < 1.e-7, "mesh Jones")
+        cfg = [*args, "--shadow", "convex-hull"]
+        info, hull, _ = run(cpu, *cfg)
+        require(info["shadow"] == "convex-hull" and meta["shadow"] == "silhouette", "shadow metadata")
+        require((compare(hull, x) < 1.e-8) == (file == tetra), "convex vs reentrant shadow")
+        if gpu:
+            _, device, _ = run(gpu, *cfg)
+            require(compare(hull, device) < 1.e-7, "CUDA shadow hull")
+    # At normal incidence the only difference is the extra triangular
+    # shadow between the two outer vertices of the notch.
+    axis = ["--obj", elbow, "--ka", 40, "--depth", 3, "--beta", 0, "--gamma", 0,
+            "--jones", "--theta-points", 2]
+    _, _, a = run(cpu, *axis)
+    _, _, b = run(cpu, *axis, "--shadow", "convex-hull")
+    r = (3 * .85 * (2 * .62 + .76 * .88) / (4 * math.pi)) ** (1 / 3)
+    extra = (.5 * 1.24 * .88) * .532 * (40 / (2 * math.pi * r)) ** 2
+    expected = [0., extra, 0., 0., 0., 0., 0., extra]
+    require(max(abs(x - y - z) for x, y, z in zip(b[0][2:], a[0][2:], expected)) < 1.e-9,
+            "wrong convex-hull shadow area")
+    require(compare(a[1:], b[1:]) < 1.e-11, "shadow must vanish in the backward direction")
+    run(cpu, *axis, "--shadow", "none", fail=True)
+    run(cpu, *axis, "--shadow", "convex-hull", "--diffraction", "surface", fail=True)
+    run(cpu, "--mu", 0, "--shadow", "convex-hull", fail=True)
     with tempfile.TemporaryDirectory() as work:
         obj = Path(work) / "copy.obj"
         mbs = obj.with_suffix(".particle")

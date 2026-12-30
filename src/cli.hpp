@@ -77,6 +77,8 @@ Isotropic orientation integration (one size, default projected, depth 24)
 Transport and output
   --diffraction surface    equivalent currents on physical facets (default)
   --diffraction projected  escaping waves plus the projected shadow
+  --shadow MODE            silhouette (default) or convex-hull for imported
+                           meshes with projected diffraction, affects shadow only
   --trace-cutoff-jones R   relative squared Jones norm, also --cutoff
                            1e-10 fixed, 1e-7 averaged over orientations
   --depth auto             continue until no patches survive (default)
@@ -178,6 +180,7 @@ struct Config {
     double beta = 53.1, gamma = 13.7, phi = 0.;
     std::vector<double> sizes, theta;
     int threads = 0, count = 1, batch = 0, seed = 373, azimuths = 1, depth = 2048;
+    std::string shadow;
     bool projected = false, dimensionless = false, sweep = false, automatic = true, jones = false;
 #ifdef __CUDACC__
     bool cpu = false;
@@ -305,6 +308,10 @@ struct Config {
             } else if (k == "--theta-grid-file") {
                 grid = true;
                 filename = next();
+            } else if (k == "--shadow") {
+                shadow = next();
+                if (shadow != "silhouette" && shadow != "convex-hull")
+                    throw std::invalid_argument("shadow must be silhouette or convex-hull");
             } else if (k == "--diffraction") {
                 auto v = next();
                 if (v != "surface" && v != "projected")
@@ -411,13 +418,17 @@ struct Config {
         if (!meshFile.empty()) {
             if (particle || ratio || scice || caps != "auto")
                 throw std::invalid_argument("choose just one mesh or built-in shape");
-            mesh = Mesh::load(meshFile, obj);
+            mesh = Mesh::load(meshFile, obj, shadow == "convex-hull");
             domain = mesh.domain();
             mu = 0.;
             diameter = 1.;
             height = mesh.length;
             if (!explicitModel) projected = true;
         }
+        if (!shadow.empty() && (!mesh.present() || !projected))
+            throw std::invalid_argument(
+                "--shadow requires --obj or --particle-file and projected diffraction");
+        if (shadow.empty()) shadow = "silhouette";
         if (!useSymmetry) domain = Domain::sphere();
         if (scice) {
             if (particle || ratio || sizes.size() != 1 || !(sizes.front() > 0.) || !(lambda > 0.))
