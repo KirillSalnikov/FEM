@@ -37,9 +37,15 @@ static double box(int type, double degrees) {
     constexpr int bins = 9, index = 4;
     double h = sin(degrees * pi / 360.), c = cos(degrees * pi / 360.);
     double kW = 257., kH = 3780.;
-    std::vector<Packet> cells(bins * 3);
+    std::vector<Packet> cells(bins * 7);
     RingTable tab{bins, kW * h, kH * h, .5 / h, cells.data(),
                   bins, bins,   kW,     .5 / c, fmin(4. * pi, .36 * kW * c)};
+    double offset = 0.;
+    if (type >= 3) {
+        tab.strips = 2;
+        tab.wallY = 20. * pi;
+        offset = (type % 2 == 1 ? 1. : -1.) * (type < 5 ? 8. * pi : 16. * pi);
+    }
     Packet& bin = cells[bins * type + index];
     bin.keep({.79, .9, 31., {{.7, .1}, {-.21, .17}, {.36, .1}, {.01, -.5}}, .17, -.41});
     bin.keep({.17, .92, -17., {{-.11, .8}, {.26, -.1}, {.2, .1}, {.3, .4}}, -.6, .27});
@@ -75,6 +81,7 @@ static double box(int type, double degrees) {
                                                               (turn  ? kW * c
                                                                : cap ? tab.a
                                                                      : tab.b);
+                v += offset / tab.b;
                 double den = sqrt(1. - u * u - v * v);
                 Vec q = cap    ? p0 * u + cross(n, p0) * v + n * den
                         : turn ? n * den + p0 * u - Vec{0., sin(psi), cos(psi)} * v
@@ -258,7 +265,7 @@ int main() {
                 check(err < 2.e-10, "sinc overlap");
                 worst = std::max(worst, err);
             }
-    for (int type = 0; type < 3; ++type)
+    for (int type = 0; type < 7; ++type)
         for (double angle : {128., 179.9}) worst = std::max(worst, box(type, angle));
     for (double deg : {175., 177.8, 179.1, 179.9, 179.999, 180.}) worst = std::max(worst, polar_box(deg));
     std::cout << "Interference cells and sinc overlaps: " << worst << "\n";

@@ -151,13 +151,116 @@ inline void trace(Packet* rows, Family family, double theta, int bins, const Sha
             auto view = Detector::make(L, theta * pi / 180., atan2(dot(e, L.axes.s), dot(e, L.axes.p)));
             for (int j = field.begin[i]; j < field.begin[i + 1]; ++j) {
                 const auto& s = field.src.p[j];
-                if (s.shadow || norm2(s.carrier - view.d) > 1.e-19) continue;
+                if (s.shadow) continue;
+                Vec mismatch = s.carrier - view.d;
+                // Detuned waves can still overlap the directly reflected
+                // beam. The opposing cavities leave the x component intact.
+                // Keep a finite strip in kH times the z detuning. The
+                // complete diffraction calculation has no such restriction.
+                bool echo = hollow && family == Family::Wall && s.face == 7 && fabs(mismatch.x) < 1.e-10 &&
+                            fabs(mismatch.z) * kH < 6. * pi && norm2(mismatch) > 1.e-19;
+                if (!echo && norm2(mismatch) > 1.e-19) continue;
                 auto result = model(family, field.rows[s.index].support, shape.facet(s.face), s, shape, L,
                                     view, h, c, psi, width, kH, depth);
+                if (echo && result.A.sq() > 0.) {
+                    auto& patch = field.rows[s.index].support;
+                    const auto& f = shape.facet(s.face);
+                    const Jones R{{view.cp, 0.}, {-view.sp, 0.}, {view.sp, 0.}, {view.cp, 0.}};
+                    result.A = radiate(f, patch, s, view, kH) * R * cis(kH * sqrt(3.) * width * h);
+                    Vec p{};
+                    result.u = equivalent(patch, f, Vec{1., 0., 0.}, p) / width;
+                    // At coincidence the variation of tangential phase
+                    // mismatch along z starts at second order. The ordinary
+                    // wall width narrows too fast for this family.
+                    result.v = 1. / sqrt(kH);
+                }
                 if (result.A.sq() > 0.) row.keep(result);
             }
         }
     }
+}
+// Side -> two walls of opposing cavities -> same side. For the wall
+// whose outward normal is y, the two mirrors rotate the refracted
+// wavevector in the yz plane. Its x component is unchanged. The ordinary
+// specular chart handles |kH h q_z|<4*pi including coherent interference.
+// Treat the outer lobes separately because the vertical first derivative
+// of the direction error vanishes at the central double reflection.
+inline void wedgeStrip(Packet& row, const Shape& shape, double kH, double h, double c, double psi, double V,
+                       double aperture) {
+    constexpr int side = 7;
+    const auto& wall = shape.f[side];
+    double k = dot(shape.f[1].n, wall.n);
+    int first = k * k > .5 ? 17 : 1, second = 18 - first;
+    double x = cos(psi), y = sin(psi), N = sqrt(1. - V * V);
+    Vec X{1., 0., 0.}, q{0., N, V}, U{0., -V, N}, p = X * x + U * y;
+    Vec d = p * c - q * h, out = p * c + q * h;
+    if (d.y >= -1.e-10 || out.y <= 1.e-10) return;
+    Vec sPol = unit(cross(p, q));
+    Frame incident{p * h + q * c, sPol};
+    Detector detector{out, {q * c - p * h, sPol}, 1., 0.};
+    Branch a[2], b[2], e[2], f[2];
+    if (split(wall, d, shape.n, a) < 2 || split(shape.f[first], a[1].d, shape.n, b) < 1 ||
+        split(shape.f[second], b[0].d, shape.n, e) < 1 || split(wall, e[0].d, shape.n, f) < 2)
+        return;
+    if (!b[0].ice || !e[0].ice || f[1].ice || fabs(f[1].d.z - out.z) * kH > 20. * pi) return;
+    Vec A = a[1].d, B = b[0].d, E = e[0].d;
+    if (dot(A, shape.f[first].n) <= 1.e-10 || dot(B, shape.f[second].n) <= 1.e-10 || E.y <= 1.e-10) return;
+    Jones J = f[1].F * e[0].F * b[0].F * a[1].F * change(frame(d), incident);
+    double delay = a[1].optical + b[0].optical + e[0].optical + f[1].optical;
+    Currents cur{};
+    cur.add(wall.n, f[1].d, 1., J);
+    Vec du = -((wall.n + q) * x + X * (V * y)) * (1. / (1. + N));
+    double W = sqrt(norm2(wall.u));
+    auto receive = [&](const Mask& m) {
+        double area = m.area() * wall.jacobian();
+        if (area * area * J.sq() * (1. + out.y * out.y) < aperture * aperture) return;
+        Vec exit{};
+        Echo r{};
+        r.u = equivalent(m, wall, X, exit) / W;
+        if (!(r.u > 0.)) return;
+        auto at = [&](Vec v, Vec w, int i) {
+            const auto& plane = shape.f[i];
+            return v - w * (dot(v - plane.a, plane.n) / dot(w, plane.n));
+        };
+        Vec entry = at(at(at(exit, E, second), B, first), A, side);
+        Vec diff = entry - exit, both = entry + exit;
+        r.xi = (c * dot(diff, du) - h * both.x) / (h * W);
+        r.eta = (-h * dot(both, U) - c * y * dot(diff, q)) / (h * N);
+        r.omega = kH * c * dot(diff, U * x - X * y);
+        Source source{cur, f[1].d, delay, copysign(wall.jacobian(), signed_area(m)), side, 0};
+        r.A = radiate(wall, m, source, detector, kH);
+        if (r.A.sq() > 0.) row.keep(r);
+    };
+    auto walk = [&](auto& self, const Mask& m, int j) -> void {
+        if (j >= 3) {
+            receive(m);
+            return;
+        }
+        const int ij[] = {side, first, second, side};
+        Vec ray[] = {A, B, E};
+        Visibility::Difference result;
+        visible(shape, m, ij[j], ij[j + 1], ray[j], true, result);
+        check_front(0, result.n > 7);
+        for (int i = 0; i < result.n; ++i) {
+            auto& part = result.fragments[i];
+            check_front(0, part.n > Mask::limit);
+            if (part.good()) self(self, part, j + 1);
+        }
+    };
+    Mask input{};
+    input.full(false);
+    walk(walk, input, 0);
+}
+inline void wedgeTable(Packet* out, const RingTable& tab, const Shape& shape, double kH, double deg,
+                       double aperture) {
+    double h = sin(deg * pi / 360.), c = cos(deg * pi / 360.), step = pi * .5 / tab.bins;
+    double width = (tab.wallY - 4. * pi) / tab.strips;
+    for (int i = 0; i < tab.strips; ++i)
+        for (int side = 0; side < 2; ++side) {
+            double V = (side ? -1 : 1) * (4. * pi + (i + .5) * width) / tab.b;
+            for (int j = 0; j < tab.bins; ++j)
+                wedgeStrip(out[(2 * i + side) * tab.bins + j], shape, kH, h, c, (j + .5) * step, V, aperture);
+        }
 }
 // Haar integrals on each box in (x,y,t). See docs/pairs.md.
 // Integrate the cross terms at their difference frequencies.
@@ -287,7 +390,13 @@ struct PairMean {
         double step = .5 * pi / std::max(tab.bins, 1);
         Mueller m{};
         for (int j = 0; j < tab.bins; ++j) {
-            auto e = cell(tab.packets[j], step);
+            auto e = cell(tab.packets[j], step, tab.strips ? 4. * pi : tab.wallY);
+            if (tab.strips)
+                for (int s = 0; s < 2 * tab.strips; ++s) {
+                    auto t = cell(tab.packets[tab.bins + tab.caps + tab.turns + s * tab.bins + j], step,
+                                  .5 * (tab.wallY - 4. * pi) / tab.strips);
+                    for (int k = 0; k < 16; ++k) e.m[k] += t.m[k];
+                }
             for (int k = 0; k < 16; ++k) m.m[k] += e.m[k];
         }
         if (tab.bins)
@@ -350,6 +459,19 @@ struct PairControl {
             if (cv.gain > 0. && (theta < 180. - 1.e-7 || (theta == 180. && c.coneFocus))) {
                 bool pole = theta >= 180. - 1.e-7;
                 cv.echo = {pole ? 0 : n, cv.a, cv.b, cv.inverseChord, nullptr, pole ? 0 : nc};
+                if (c.mu > 0. && !pole && depth >= 3 && cv.b * .22 > 4. * pi) {
+                    double cs = cos(theta * pi / 360.);
+                    double g = shape.f[1].n.z;
+                    double matching = fabs(1. - 2. * g * g) * shape.n;
+                    // At theta*=2 acos(m |cos(2 alpha)|) the direct and
+                    // double reflections coincide. Add a guard region
+                    // for the slope at the edge and finite diffraction.
+                    if (cs + .5 * .22 * .22 + 4. * pi / kH > matching) {
+                        cv.echo.wallY = .22 * cv.b;
+                        cv.echo.strips = 5;
+                        count += 2 * n * cv.echo.strips;
+                    }
+                }
                 if (!pole) count += n + nc;
                 if (theta >= 120.) {
                     double kW = kH * c.diameter * .5, cs = cos(theta * pi / 360.);
@@ -395,6 +517,9 @@ struct PairControl {
                             if (nc) solve(dst + n, pairs::Family::Cap, nc);
                         }
                         if (cv.echo.turns) solve(dst + cv.echo.bins + cv.echo.caps, pairs::Family::Turn, n);
+                        if (cv.echo.strips)
+                            pairs::wedgeTable(dst + cv.echo.bins + cv.echo.caps + cv.echo.turns, cv.echo,
+                                              shape, kH, c.theta[i], aperture);
                         cv.echo.packets = dst;
                         cv.expectation = pairs::PairMean::ring(cv.echo);
                     } catch (...) {

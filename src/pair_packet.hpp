@@ -98,7 +98,8 @@ struct RingTable {
     int turns = 0;
     double kW = 0., ic = 0., limitY = 0.;
     bool polar = false;
-    double polarLimit = 0., polarW = 0.;
+    double polarLimit = 0., polarW = 0., wallY = 4. * pi;
+    int strips = 0;
     EHD static Jones rotate(Jones A, double c, double s) {
         const Jones R{{c, 0.}, {s, 0.}, {-s, 0.}, {c, 0.}};
         return R * A * R;
@@ -185,7 +186,7 @@ struct RingTable {
     EHD bool sample(Vec d, Vec s, Jones& field, double& jac) const {
         Vec q = (s - d) * ih;
         double y = q.z * b;
-        if (fabs(y) >= 4. * pi) return caps && capSample(d, s, field, jac);
+        if (fabs(y) >= wallY) return caps && capSample(d, s, field, jac);
         double X = fabs(q.x), Y = fabs(q.y);
         double t = fabs(.5 * X - .86602540378443864676 * Y);
         double u = fmin(X, t), x = u * a;
@@ -202,7 +203,15 @@ struct RingTable {
         double psi = atan2(fabs(p.z), hypot(p.x, p.y));
         double step = pi * .5 / bins;
         int j = lo(int(psi / step), bins - 1);
-        field = packets[j].field(x, y, psi - step * (j + .5));
+        if (strips && fabs(y) >= 4. * pi) {
+            double w = (wallY - 4. * pi) / strips;
+            int k = lo(int((fabs(y) - 4. * pi) / w), strips - 1);
+            int sign = int(y < 0.);
+            y -= copysign(4. * pi + (k + .5) * w, y);
+            field =
+                packets[bins + caps + turns + (2 * k + sign) * bins + j].field(x, y, psi - step * (j + .5));
+        } else
+            field = packets[j].field(x, y, psi - step * (j + .5));
         jac = den;
         return true;
     }

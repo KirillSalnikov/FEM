@@ -158,8 +158,12 @@ def pair_control(*binaries):
                 common[common.index("--mid-depth")+1] = 3
                 meta, dual, _ = run(binary, *common, "--pair-depth", 2, "--pair-fine-depth", 3)
                 base, out, _ = run(binary, *common, "--pair-depth", 3)
-                require(base["pair_cells"] > 0 and meta["pair_cells"] == 2 * base["pair_cells"],
+                # The double reflection from both cavities needs three events
+                # after entry. Its additional strips appear only at depth 3.
+                require(base["pair_cells"] > 0 and base["pair_cells"] < meta["pair_cells"] <= 2 * base["pair_cells"],
                         "missing facet pilot " + str(shape))
+                if shape[0] == "--mu":
+                    require(meta["pair_cells"] < 2 * base["pair_cells"], "missing double-reflection strips")
                 require(compare(out, dual) < 3e-8, "pair controls fail to telescope " + str(shape))
                 schedule([180])
                 pole, isolated, _ = run(binary, *common, "--pair-depth", 3)
