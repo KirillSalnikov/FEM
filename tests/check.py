@@ -46,6 +46,30 @@ def compare(lhs, rhs):
     return worst
 
 
+def tir_orbits(*binaries):
+    # Near horizontal incidence the backscatter proposal routinely
+    # visits deep orbits. Keep the same physical depth and cutoffs.
+    with tempfile.TemporaryDirectory() as work:
+        plan = Path(work) / "back.csv"
+        plan.write_text("theta_deg,N_level0,N_level1,N_level2,N_level3,phi_points\n"
+                        "180,4,2,1,1,1\n")
+        opts = ["--ka", 10000, "--scice-column", "--ri", 1.3116, 0,
+                "--depth", 96, "--orientation-plan", plan, "--fast", "--restore-weak",
+                "--batch", 16, "--seed", 373, "--lattice", "extended", "--mirror-control",
+                "--low-depth", 6, "--mid-depth", 20, "--min-flux", 1e-8, "--min-aperture", 2e-7]
+        for binary in binaries:
+            off, ref, _ = run(binary, *opts, "--tir-cycles", "off")
+            on, got, _ = run(binary, *opts, "--tir-cycles", "on")
+            require(off["orbit_steps"] == 0 and on["orbit_steps"] > 0, "inactive orbit test")
+            require(on["orbit_steps"] % 6 == 0 and on["orbit_steps"] <= on["tir"], "orbit accounting")
+            for key in ["modes", "depth", "tir", "at_limit"]:
+                require(off[key] == on[key], "changed orbit statistics " + key)
+            require(compare(got, ref) < 3e-7, "Jones powers changed the angular diagram")
+    run(binaries[0], "--ka", 10, "--mu", .8, "--diffraction", "projected",
+        "--tir-cycles", "on", fail=True)
+    run(binaries[0], "--ka", 10, "--tir-cycles", "invalid", fail=True)
+
+
 def slab(binary, method):
     # At axial incidence only the parallel end faces radiate on the axis.
     # Compare complex Jones amplitudes with the infinite reflection series.
@@ -706,6 +730,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    tir_orbits(*sys.argv[1:])
     transition(*sys.argv[1:])
     meshes(*sys.argv[1:])
     checkpoint(cpu)

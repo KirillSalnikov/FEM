@@ -89,10 +89,13 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
         }
         Buffer<Light> sun(d, count);
         sun.set(lights.data());
+        bool convexPrism = c.wholeCaps && c.projected;
         int n = c.mesh.present()
                     ? importedTransport(c, d, s, lights, sun.p,
                                         Level{c.depth, batch, c.minFlux, c.minAperture}, rows, stats)
-                    : propagate(d, s, sun.p, count, c.depth, c.tau, true, rows, stats, c.minFlux);
+                : convexPrism ? prism(d, s, sun.p, count, c.depth, c.tau, rows, stats, c.minFlux,
+                                      c.minAperture, faces, {}, c.tirCycles)
+                              : propagate(d, s, sun.p, count, c.depth, c.tau, true, rows, stats, c.minFlux);
         if (c.automatic && stats.remaining)
             throw std::runtime_error(std::to_string(stats.remaining) +
                                      " patches still active at --max-depth " + std::to_string(c.depth) +
@@ -100,7 +103,7 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
         t.transport += ms(start);
         start = Clock::now();
         FarField far(d, s, rows, n, count, c.projected ? stats.lastDirect : 0, c.minAperture,
-                     c.mesh.present() && c.projected, sun.p, int(c.mesh.screen.size()));
+                     convexPrism || (c.mesh.present() && c.projected), sun.p, int(c.mesh.screen.size()));
         d.sync();
         t.prepare += ms(start);
         start = Clock::now();
@@ -238,7 +241,8 @@ int run(const Config& c) {
               << ",\"min_aperture\":" << c.minAperture << ",\"cutoff\":" << c.tau
               << ",\"modes\":" << stats.modes << ",\"depth\":" << stats.depth
               << ",\"at_limit\":" << stats.remaining << ",\"tir\":" << stats.tir
-              << ",\"resident_steps\":" << stats.resident << ",\"parallel_steps\":" << stats.parallel
+              << ",\"orbit_steps\":" << stats.orbit << ",\"resident_steps\":" << stats.resident
+              << ",\"parallel_steps\":" << stats.parallel
               << ",\"peak_buffers_MiB\":" << double(d.peak) / 1048576. << ",\"startup_ms\":" << init
               << ",\"transport_ms\":" << t.transport << ",\"prepare_ms\":" << t.prepare
               << ",\"diffraction_ms\":" << t.diffraction << ",\"total_ms\":" << ms(start) << "}\n";

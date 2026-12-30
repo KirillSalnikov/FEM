@@ -94,7 +94,7 @@ struct Mode {
     Wave wave;
     Mask support;
     int panel; // orientation * faces + facet
-    int pilot; // coarsest common path, only used for beam-guided sampling
+    int pilot; // guide on exits, next physical layer on the interior front past the pilot cutoff
     EHD void set(int p, const Wave& w, const Mask& m, int guide = 0) {
         pilot = guide;
         panel = p;
@@ -349,7 +349,7 @@ struct Chain {
     }
 };
 struct Transport {
-    long long modes = 0, tir = 0, remaining = 0;
+    long long modes = 0, tir = 0, remaining = 0, orbit = 0;
     int depth = 0, resident = 0, parallel = 0, lastDirect = 0, fallbackBatches = 0;
 };
 inline void check_front(int count, int overflow) {

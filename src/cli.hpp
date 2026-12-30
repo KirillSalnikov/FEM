@@ -102,6 +102,8 @@ Transport and output
   --fast                   screened projected average, plus a third control
                            in --fullauto (1e-7 flux, 5e-6 aperture at the end)
   --backend cpu|cuda       CPU binary defaults to cpu, CUDA binary to cuda
+  --tir-cycles auto|on|off  chain deep reflections, using six-bounce powers
+                           (projected solid prism with whole caps only)
   --batch N                maximum number of simultaneous incidences
   --threads N              CPU diffraction workers (default OpenMP settings)
   --output PATH            directory or .csv file (default mueller.csv)
@@ -199,6 +201,7 @@ struct Config {
     double diameter = .7, mu = .8, n = 1.3116, lambda = .532, tau = 1.e-10;
     double minFlux = 0., minAperture = 0.;
     std::string precision = "auto";
+    int tirCycles = -1;
     bool fast = false, mixed = false, scice = false, wholeCaps = false;
     double beta = 53.1, gamma = 13.7, phi = 0.;
     std::vector<double> sizes, theta;
@@ -378,7 +381,17 @@ struct Config {
                 depth = integer(next(), 1, 8192);
             } else if (k == "--threads")
                 threads = integer(next(), 1, 1024);
-            else if (k == "--batch")
+            else if (k == "--tir-cycles") {
+                auto v = next();
+                if (v == "auto")
+                    tirCycles = -1;
+                else if (v == "on")
+                    tirCycles = 1;
+                else if (v == "off")
+                    tirCycles = 0;
+                else
+                    throw std::invalid_argument("specify --tir-cycles auto, on or off");
+            } else if (k == "--batch")
                 batch = integer(next(), 1, 4096);
             else if (k == "--precision")
                 precision = next();
@@ -499,7 +512,7 @@ struct Config {
             throw std::invalid_argument("expected auto, whole or split caps");
         if (caps == "whole" && mu != 0.) throw std::invalid_argument("whole caps require a solid column");
         wholeCaps = !mesh.present() && mu == 0. &&
-                    (caps == "whole" || (caps == "auto" && (scice || fast || tm.enabled)));
+                    (caps == "whole" || (caps == "auto" && (scice || fast || tm.enabled || tirCycles > 0)));
         if (minRestored && (!adaptive || !restore || !powerOfTwo(minRestored) || minRestored > maxSamples))
             throw std::invalid_argument("--min-restored needs --fullauto --restore-weak and a power of two "
                                         "within --max-orientations");
@@ -612,6 +625,9 @@ struct Config {
         }
         if (minFlux < 0. || minAperture < 0. || !std::isfinite(minAperture * minAperture))
             throw std::invalid_argument("invalid screening threshold");
+        if (tirCycles > 0 && (!projected || !wholeCaps))
+            throw std::invalid_argument(
+                "--tir-cycles on requires projected diffraction on a solid prism with whole caps");
         if (!projected && minAperture != 0.)
             throw std::invalid_argument("--min-aperture requires --diffraction projected");
         if (multilevel() && sizes.size() != 1) throw std::invalid_argument("pass one size per lattice run");

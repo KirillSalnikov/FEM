@@ -401,7 +401,7 @@ int main(int argc, char** argv) try {
         if (c.mesh.present())
             n = importedTransport(c, d, &shape, {l}, &l, {c.depth, 1, c.minFlux, c.minAperture}, data, t);
         else if (clipped)
-            n = prism(d, &shape, &l, 1, c.depth, c.tau, data, t, c.minFlux, c.minAperture);
+            n = prism(d, &shape, &l, 1, c.depth, c.tau, data, t, c.minFlux, c.minAperture, faces, {}, c.tirCycles);
         else
             n = propagate(d, &shape, &l, 1, c.depth, c.tau, true, data, t, c.minFlux);
     }

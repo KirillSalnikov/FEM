@@ -24,6 +24,7 @@ struct Level {
 inline void accumulate(Transport& total, const Transport& part, bool fine) {
     total.modes += part.modes;
     total.tir += part.tir;
+    total.orbit += part.orbit;
     if (fine) total.remaining += part.remaining;
     total.depth = std::max(total.depth, part.depth);
     total.resident += part.resident;
@@ -69,7 +70,7 @@ class Integrator {
     double kH, units;
     Lattice lattice;
     AzimuthProposal azimuth;
-    bool usePrism() const { return c.wholeCaps && c.projected && !d.cpu; }
+    bool usePrism() const { return c.wholeCaps && c.projected; }
     MirrorControl mirror(int i, std::vector<MirrorFacet>& facets) const {
         if (c.mirrorControl && c.mesh.present())
             return MirrorControl::mesh(kH, c.mesh.panels, c.n, c.theta[i], facets);
@@ -112,8 +113,11 @@ class Integrator {
     void extend(int id, int first, int end, const std::vector<int>& ids) {
         const Level& level = levels[id];
         Lattice rule = lattice;
-        if (c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.)
-            rule.focusBackscatter(kH, c.diameter);
+        const bool back = c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.;
+        if (back) rule.focusBackscatter(kH, c.diameter);
+        // Long, nearly horizontal orbits cluster at the exact backscatter
+        // pole. Elsewhere divergent chains cost more than they save on CUDA.
+        int cycles = c.tirCycles < 0 ? int(d.cpu || back) : c.tirCycles;
         const bool fine = id == (c.restore ? 3 : 2);
         int nt = int(ids.size());
         Buffer<Mueller> sums(d, nt * shifts);
@@ -154,7 +158,7 @@ class Integrator {
             Transport block;
             int n = c.mesh.present() ? importedTransport(c, d, model, lights, sun.p, level, data, block)
                     : usePrism() ? prism(d, model, sun.p, count, level.depth, c.tau, data, block, level.flux,
-                                         level.aperture, faces, pilot(c))
+                                         level.aperture, faces, pilot(c), cycles)
                                  : propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block,
                                              level.flux);
             if (fine && c.automatic && block.remaining)
@@ -386,13 +390,21 @@ class Integrator {
             // Limit the number of uncommitted CPU fragments. Convex GPU
             // transport has no reflected branches in the exterior medium.
             int cap = c.projected && !d.cpu ? std::max(32, 8192 / int(c.mesh.panels.size())) : 32;
-            for (auto& level : levels)
+            for (auto& level : levels) {
                 level.batch = d.cpu ? std::min(16, omp_get_max_threads()) : std::min(level.batch, cap);
+                // Small fronts starve a wavefront GPU, especially in the
+                // last few bounces. Scale by geometry as well as free VRAM.
+                if (d.cpu || !c.projected || !c.fast || level.depth > 12 || !c.mesh.convex) continue;
+                size_t allowance = c.mesh.panels.size() * (size_t(24) << 10) * std::max(8, level.depth);
+                int n = 1;
+                while (n < 4096 && allowance <= d.budget / (2 * n)) n *= 2;
+                level.batch = std::max(level.batch, n);
+            }
         }
         // Deep, narrow prisms leave very few active footprints in the tail.
         // Let independent incidences fill the device on these sparse layers.
         // Avoid this policy for cavities, which have many more live branches.
-        if (!c.batch && usePrism() && c.depth >= 64 && c.diameter <= .7 && c.minFlux > 0.) {
+        if (!c.batch && !d.cpu && usePrism() && c.depth >= 64 && c.diameter <= .7 && c.minFlux > 0.) {
             int cap = 1;
             while (cap < 4096 && size_t(2 * cap) <= d.budget / (2u << 20)) cap *= 2;
             for (int j = 0; j < 3; ++j) levels[j].batch = std::max(levels[j].batch, cap);

@@ -23,7 +23,8 @@ inline int tTrace(const Config& c, Device& d, const Shape* s, const std::vector<
         return importedTransport(c, d, s, inc, sun, Level{c.depth, int(inc.size()), c.minFlux, c.minAperture},
                                  data, trace);
     if (c.projected && c.wholeCaps)
-        return prism(d, s, sun, int(inc.size()), c.depth, c.tau, data, trace, c.minFlux, c.minAperture);
+        return prism(d, s, sun, int(inc.size()), c.depth, c.tau, data, trace, c.minFlux, c.minAperture, faces,
+                     {}, c.tirCycles);
     return propagate(d, s, sun, int(inc.size()), c.depth, c.tau, true, data, trace, c.minFlux);
 }
 
