@@ -31,13 +31,18 @@ inline void accumulate(Transport& total, const Transport& part, bool fine) {
     total.fallbackBatches += part.fallbackBatches;
 }
 
+inline Guide pilot(const Config& c) {
+    if (!c.beamFocus) return {};
+    return {std::min(c.lowDepth, 4), std::max({8.e-4, c.minFlux, c.coarseFlux, c.three ? c.midFlux : 0.}),
+            std::max({8.e-4, c.minAperture, c.coarseAperture, c.three ? c.midAperture : 0.})};
+}
 // The fast convex path can discard exited rays immediately. An
 // arbitrary closed surface also needs visibility through the air.
 inline int importedTransport(const Config& c, Device& d, const Shape* s, const std::vector<Light>& lights,
                              const Light* sun, const Level& level, Buffer<Mode>& data, Transport& stats) {
     if (c.mesh.convex && c.projected && !d.cpu)
         return prism<true>(d, s, sun, int(lights.size()), level.depth, c.tau, data, stats, level.flux,
-                           level.aperture, int(c.mesh.panels.size()));
+                           level.aperture, int(c.mesh.panels.size()), pilot(c));
     if (c.projected && !d.cpu) {
         Transport attempt;
         int n = occluded(d, s, sun, int(lights.size()), int(c.mesh.panels.size()), level.depth, c.tau, data,
@@ -149,7 +154,7 @@ class Integrator {
             Transport block;
             int n = c.mesh.present() ? importedTransport(c, d, model, lights, sun.p, level, data, block)
                     : usePrism() ? prism(d, model, sun.p, count, level.depth, c.tau, data, block, level.flux,
-                                         level.aperture)
+                                         level.aperture, faces, pilot(c))
                                  : propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block,
                                              level.flux);
             if (fine && c.automatic && block.remaining)
@@ -171,7 +176,7 @@ class Integrator {
                 bool pole = nt == 1 && (c.theta[ids.front()] == 0. || c.theta[ids.front()] == 180.);
                 DeviceAverage avg(d, pole ? 1 : c.azimuths);
                 avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, sums.p, azimuth,
-                              c.domain.mirror);
+                              c.domain.mirror, c.beamFocus);
             }
 #endif
             times.diffraction += ms(start);
@@ -502,9 +507,10 @@ class Integrator {
     }
     void report(std::ostream& out) const {
         out << ",\"integration\":\"" << (c.adaptive ? "adaptive" : "plan") << "\",\"sampling\":\""
-            << (c.prismFocus ? "prism"
-                : c.focus    ? "hollow"
-                             : "uniform")
+            << (c.beamFocus    ? "beams"
+                : c.prismFocus ? "prism"
+                : c.focus      ? "hollow"
+                               : "uniform")
             << "\",\"shifts\":" << shifts << ",\"low_depth\":" << c.lowDepth
             << ",\"coarse_flux\":" << c.coarseFlux << ",\"coarse_aperture\":" << c.coarseAperture
             << ",\"low_batch\":" << levels[0].batch << ",\"fine_batch\":" << levels[2].batch

@@ -59,6 +59,13 @@ EHD bool prismExit(const Face& f, const Face& g, Vec d, const Mask& input, Mask&
     h.project(m);
     return false;
 }
+// Select the same pilot paths in every level of the multilevel estimator.
+// Only the azimuth density sees this extra threshold. Physical apertures
+// are included according to their own level, with the original amplitude.
+struct Guide {
+    int depth = -1;
+    double flux = 0., aperture = 0.;
+};
 template <bool imported> struct WalkPrism {
     const Shape* model;
     const Mode* front;
@@ -66,6 +73,7 @@ template <bool imported> struct WalkPrism {
     bool direct, last;
     double tau, minFlux, minAperture;
     Append inside, exit;
+    Guide guide;
     EHD void operator()(int i) const {
         const Mode& u = front[i];
         const int count = imported ? model->count : faces;
@@ -84,7 +92,9 @@ template <bool imported> struct WalkPrism {
             Jones A = ray.F * w.value;
             double c = dot(ray.d, f.n);
             if (area * area * A.sq() * (1. + c * c) >= minAperture * minAperture)
-                exit.put(u.panel, {ray.d, w.delay + ray.optical, A}, m);
+                exit.put(u.panel, {ray.d, w.delay + ray.optical, A}, m,
+                         guide.depth >= 0 && (direct || u.pilot) &&
+                             area * area * A.sq() * (1. + c * c) >= guide.aperture * guide.aperture);
         }
         if (last) return;
         if (n == 1) add(&inside.stats->tir);
@@ -96,6 +106,8 @@ template <bool imported> struct WalkPrism {
         if (power == 0. || (!direct && (power < cutoff[u.panel / count] ||
                                         area * power * model->n * fabs(dot(ray.d, f.n)) < minFlux)))
             return;
+        bool guided = guide.depth > 0 &&
+                      (direct || (u.pilot && area * power * model->n * fabs(dot(ray.d, f.n)) >= guide.flux));
         Wave next{ray.d, w.delay + ray.optical, A};
         Bounds bound{};
         if constexpr (imported) bound = Bounds::of(f, m);
@@ -129,14 +141,15 @@ template <bool imported> struct WalkPrism {
             } else
                 complete = prismExit(f, g, next.d, m, target);
             if (target.n > Mask::limit || target.area() > 1.e-17)
-                inside.put(u.panel - from + face, next, target);
+                inside.put(u.panel - from + face, next, target, guided);
             if (complete) break;
         }
     }
 };
 template <bool imported = false>
 inline int prism(Device& d, const Shape* s, const Light* lights, int batch, int depth, double tau,
-                 Buffer<Mode>& rows, Transport& t, double minFlux, double minAperture, int nfaces = faces) {
+                 Buffer<Mode>& rows, Transport& t, double minFlux, double minAperture, int nfaces = faces,
+                 Guide guide = {}) {
     Buffer<Mode> left(d, 64 * batch), right(d, 64 * batch);
     Buffer<Mode>* front = &left;
     Buffer<Mode>* next = &right;
@@ -171,7 +184,8 @@ inline int prism(Device& d, const Shape* s, const Light* lights, int batch, int 
                                              minFlux,
                                              minAperture,
                                              {next->p, &stats.p->footprint, next->size},
-                                             {rows.p + available, &stats.p->visible, rows.size - available}});
+                                             {rows.p + available, &stats.p->visible, rows.size - available},
+                                             {guide.depth - level, guide.flux, guide.aperture}});
             r = stats.one();
             check_front(r.footprint.regions, r.footprint.overflow);
             check_front(r.visible.regions, r.visible.overflow);

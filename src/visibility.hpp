@@ -110,7 +110,7 @@ struct MeshTrace {
             Mask m{};
             m.fullFace(f, mesh.rims.data());
             visibility.clear(m, i, -1, -l.d, false, [&](const Mask& p) {
-                direct.push_back({{l.d, 0., incident(l)}, p, start + i});
+                direct.push_back({{l.d, 0., incident(l)}, p, start + i, 0});
             });
         }
         if (direct.empty()) throw std::runtime_error("mesh has no illuminated area");
@@ -140,7 +140,7 @@ struct MeshTrace {
                         visibility.clear(m, from, -1, ray.d, false, [&](const Mask& p) {
                             double area = p.area() * f.jacobian();
                             if (area * area * power * (1. + c * c) >= aperture * aperture)
-                                output.push_back({wave, p, mode.panel});
+                                output.push_back({wave, p, mode.panel, 0});
                         });
                     }
                     if (level == depth || (!ray.ice && (mesh.convex || f.hull)) || power == 0.) continue;
@@ -157,7 +157,7 @@ struct MeshTrace {
                         check_front(0, target.n > Mask::limit);
                         if (target.area() <= 1.e-17) continue;
                         visibility.clear(target, k, from, -ray.d, ray.ice,
-                                         [&](const Mask& p) { next.push_back({wave, p, start + k}); });
+                                         [&](const Mask& p) { next.push_back({wave, p, start + k, 0}); });
                     }
                 }
             }

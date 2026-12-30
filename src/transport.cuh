@@ -94,7 +94,9 @@ struct Mode {
     Wave wave;
     Mask support;
     int panel; // orientation * faces + facet
-    EHD void set(int p, const Wave& w, const Mask& m) {
+    int pilot; // coarsest common path, only used for beam-guided sampling
+    EHD void set(int p, const Wave& w, const Mask& m, int guide = 0) {
+        pilot = guide;
         panel = p;
         wave = w;
         support.copy_active(m);
@@ -107,14 +109,14 @@ struct Append {
     Mode* rows;
     Progress* stats;
     int cap;
-    EHD void put(int panel, const Wave& wave, const Mask& m) const {
+    EHD void put(int panel, const Wave& wave, const Mask& m, int guide = 0) const {
         if (m.n > Mask::limit) {
             add(&stats->overflow);
             return;
         }
         if (!m.good()) return;
         int idx = add(&stats->regions);
-        if (idx < cap) rows[idx].set(panel, wave, m);
+        if (idx < cap) rows[idx].set(panel, wave, m, guide);
     }
 };
 struct Start {

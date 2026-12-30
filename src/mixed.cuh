@@ -45,6 +45,11 @@ template <bool projected> struct Pack {
             auto a = mode[w.index].wave.value;
             p.k[0] = pair4(a.a, a.b, w.jac);
             p.k[1] = pair4(a.c, a.d, w.jac);
+            // Projected apertures only use two current rows. Use the
+            // spare slot for guide width and energy, independent of phase.
+            double area = fabs(w.jac * p.d.w);
+            double power = (w.shadow || !mode[w.index].pilot) ? 0. : area * area * a.sq() * .5;
+            p.j[2] = make_float4(kH * kH * area, 0.f, 0.f, power);
         } else {
             auto& a = w.current;
             p.j[0] = pair4(a.jp.x, a.js.x, w.jac);

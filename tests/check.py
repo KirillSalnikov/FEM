@@ -586,6 +586,43 @@ def transition(cpu, gpu=None):
 
 
 
+def beam_sampling(cpu, gpu=None):
+    """Beam nodes must couple across levels, shadow layouts and batch sizes."""
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        path = root / "rule.csv"
+        header = "theta_deg,N_level0,N_level1,N_level2,phi_points"
+        path.write_text(header + "\n0,32,8,4,64\n56,128,64,16,64\n121,64,32,8,64\n180,32,16,4,64\n")
+        opts = ["--orientation-plan", path, "--ka", 200, "--depth", 8,
+                "--sampling", "beams", "--fast"]
+        run(cpu, *opts, "--scice-column", fail=True)
+        if not gpu:
+            return
+        meshes = Path(__file__).resolve().parents[1] / "examples" / "meshes"
+        run(gpu, *opts, "--mu", .8, "--precision", "mixed", fail=True)
+        run(gpu, *opts, "--particle-file", meshes / "elbow.particle", fail=True)
+        run(gpu, *opts, "--scice-column", "--precision", "double", fail=True)
+        run(gpu, "--fullauto", "--ka", 200, "--fast", "--scice-column",
+            "--sampling", "beams", "--phi-points", 16, fail=True)
+        for obj in [("--scice-column",), ("--particle-file", meshes / "cube.particle",
+                                         "--mesh-panels", "whole", "--shadow", "convex-hull"),
+                    ("--particle-file", meshes / "tip6.particle", "--symmetry", "none")]:
+            meta, a, _ = run(gpu, *opts, *obj, "--batch", 1024, "--mirror-control")
+            small, b, _ = run(gpu, *opts, *obj, "--batch", 43, "--mirror-control")
+            require(meta["sampling"] == small["sampling"] == "beams", "missing beam guide")
+            require(compare(a, b) < 3.e-5, "beam density depends on ray queue order")
+        # A change in the proposal cannot silently reuse the old sample prefix.
+        state = root / "guide.fem"
+        args = ["--ka", 80, "--scice-column", "--fast", "--fullauto",
+                "--max-orientations", 1024, "--theta-range", 64, 64, "--theta-points", 1,
+                "--depth", 8, "--rtol", .9, "--checkpoint", state]
+        _, x, _ = run(gpu, *args, "--sampling", "beams")
+        args[-2] = "--resume"
+        _, y, _ = run(gpu, *args, "--sampling", "beams")
+        require(compare(x, y) < 1.e-12, "beam checkpoint changed")
+        run(gpu, *args, "--sampling", "uniform", fail=True)
+
+
 def main():
     cpu = sys.argv[1]
     for binary in sys.argv[1:]:
@@ -656,6 +693,7 @@ def main():
     restore_weak(*sys.argv[1:])
     series(*sys.argv[1:])
     lattice(*sys.argv[1:])
+    beam_sampling(*sys.argv[1:])
     print("CLI checks passed")
 
 

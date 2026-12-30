@@ -67,7 +67,8 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --mirror-control          specular control on prism walls or exposed mesh faces
   --restore-weak            add a paired level without flux and aperture screens
                             to --fast --fullauto (keeps --cutoff and depth)
-  --sampling auto|uniform|hollow|prism   importance density (auto)
+  --sampling auto|uniform|hollow|prism|beams   importance density (auto)
+      beams: convex, projected, CUDA mixed with 32 to 512 phi points
   --low-depth N            depth of the coupled control (4)
   --coarse-flux F          flux threshold for the control
   --coarse-aperture A      projected aperture threshold for the control
@@ -150,7 +151,7 @@ struct Config {
     Domain domain;
     bool useSymmetry = true;
     bool restore = false;
-    bool three = false, mbsLattice = false, prismFocus = false;
+    bool three = false, mbsLattice = false, prismFocus = false, beamFocus = false;
     bool owen = false, extendedLattice = false, individual = false, mirrorControl = false;
     int midDepth = -1;
     double midFlux = 1.e-5, midAperture = 2.e-5;
@@ -511,11 +512,13 @@ struct Config {
                 throw std::invalid_argument("the plan already specifies theta and phi counts");
             if (!powerOfTwo(maxSamples) || !(target > 0. && target < 1.))
                 throw std::invalid_argument("expected dyadic sample cap and 0 < rtol < 1");
-            if ((mesh.present() || !useSymmetry) && (sampling != "auto" && sampling != "uniform"))
+            beamFocus = sampling == "beams";
+            if ((mesh.present() || !useSymmetry) && sampling != "auto" && sampling != "uniform" && !beamFocus)
                 throw std::invalid_argument(
-                    "file geometries and --symmetry none require uniform orientation sampling");
-            if (sampling != "auto" && sampling != "uniform" && sampling != "hollow" && sampling != "prism")
-                throw std::invalid_argument("expected auto, uniform, hollow or prism sampling");
+                    "for files or --symmetry none use uniform sampling (or beams for convex CUDA cases)");
+            if (sampling != "auto" && sampling != "uniform" && sampling != "hollow" && sampling != "prism" &&
+                !beamFocus)
+                throw std::invalid_argument("expected auto, uniform, hollow, prism or beams sampling");
             sweep = true;
             if (!explicitModel) projected = true;
             if (!explicitDepth && !cap) {
@@ -647,6 +650,16 @@ struct Config {
         if (three && (midFlux < 0. || midAperture < 0. || !std::isfinite(midAperture * midAperture) ||
                       (!projected && midAperture > 0.)))
             throw std::invalid_argument("invalid middle thresholds");
+        if (beamFocus) {
+            if (!mixed || cpu || !projected || azimuths < 32 || azimuths > 512)
+                throw std::invalid_argument(
+                    "beams sampling requires CUDA mixed, projected diffraction and 32 to 512 phi points");
+            if (mesh.present() ? !mesh.convex : !wholeCaps)
+                throw std::invalid_argument(
+                    "beams sampling needs a convex mesh or a solid column with whole caps");
+            if (batch > (1 << 24) / azimuths)
+                throw std::invalid_argument("reduce --batch for beams sampling");
+        }
         if (multilevel() && theta.size() > 8192)
             throw std::invalid_argument("split the lattice run into fewer theta angles");
         if (output.empty()) throw std::invalid_argument("empty output path");

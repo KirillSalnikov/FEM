@@ -56,6 +56,7 @@ struct Screen {
         const auto& l = lights[pose];
         auto& m = rows[offset + i];
         m.panel = -1;
+        m.pilot = 0;
         if (dot(l.d, f.n) >= -1.e-12) return;
         m.panel = pose * model->count;
         m.wave = {l.d, 0., incident(l)};

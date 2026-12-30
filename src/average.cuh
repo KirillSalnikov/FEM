@@ -1,6 +1,7 @@
 #pragma once
 #include "far_field.cuh"
 #include "azimuth.hpp"
+#include "beams.hpp"
 #include "mirror.hpp"
 
 namespace eik {
@@ -18,6 +19,93 @@ struct View {
     }
 };
 #ifdef __CUDACC__
+struct BuildBeams {
+    const Packed* p;
+    const int* offsets;
+    const View* views;
+    const Rotation* rot;
+    const Light* lights;
+    int nt;
+    BeamLobes* lobes;
+    EHD void operator()(int i) const {
+#ifdef __CUDA_ARCH__
+        int u = i / nt;
+        const auto& v = views[i % nt];
+        const auto& l = lights[u];
+        auto& dst = lobes[i];
+        dst.count = 0;
+        dst.offset = .5 + atan2(rot[u].s, rot[u].c) / (2. * pi);
+        if (v.st < 1.e-6) return;
+        using Lobe = BeamLobes::Lobe;
+        // Rays with identical centers can have different amplitudes and
+        // widths. A strict order makes selection independent of GPU atomics.
+        auto less = [](const Lobe& a, const Lobe& b) {
+            if (a.w != b.w) return a.w < b.w;
+            if (a.x != b.x) return a.x < b.x;
+            if (a.y != b.y) return a.y < b.y;
+            return a.a < b.a;
+        };
+        float weakest = 0.f;
+        int worst = 0;
+        BeamLobes::Lobe row[BeamLobes::limit];
+        int n = 0;
+        for (int j = offsets[u]; j < offsets[u + 1]; ++j) {
+            const auto& b = p[j];
+            if (b.j[2].w < 3.e-6f) continue;
+            const auto d = b.d;
+            float x = l.axes.p.x * d.x + l.axes.p.y * d.y + l.axes.p.z * d.z;
+            float y = l.axes.s.x * d.x + l.axes.s.y * d.y + l.axes.s.z * d.z;
+            float ct = l.d.x * d.x + l.d.y * d.y + l.d.z * d.z;
+            float st = sqrtf(x * x + y * y);
+            if (st < 1.e-5f) continue;
+            float h = v.st - st, z = v.ct - ct;
+            float R = 0.18f * b.j[2].x;
+            float t = 1.f + R * (h * h + z * z);
+            float a = sqrtf(t / (t + 4.f * R * st * float(v.st)));
+            if (!(a > 1.e-14f && a <= .42f)) continue;
+            float val = b.j[2].w * a * rsqrtf(t) / t;
+            if (val < weakest || !(val > 0.f && isfinite(val))) continue;
+            BeamLobes::Lobe lobe{x / st, y / st, a, val};
+            if (n == BeamLobes::limit && !less(row[worst], lobe)) continue;
+            int pos = n < BeamLobes::limit ? n++ : worst;
+            row[pos] = lobe;
+            if (n == BeamLobes::limit) {
+                weakest = row[0].w;
+                worst = 0;
+                for (int k = 1; k < n; ++k)
+                    if (less(row[k], row[worst])) {
+                        weakest = row[k].w;
+                        worst = k;
+                    }
+            }
+        }
+        for (int j = 1; j < n; ++j) {
+            auto a = row[j];
+            int k = j;
+            while (k > 0 && less(a, row[k - 1])) {
+                row[k] = row[k - 1];
+                --k;
+            }
+            row[k] = a;
+        }
+        float top = 0.f;
+        for (int j = 0; j < n; ++j) top = fmaxf(top, row[j].w);
+        if (top <= 0) return;
+        float sum = 1.e-12f / top;
+        for (int j = 0; j < n; ++j) {
+            float y = row[j].w / top;
+            row[j].w = y < .0004f ? 0 : powf(y, 0.7f);
+            sum += row[j].w;
+        }
+        float mass = 0.7f / sum;
+        for (int j = 0; j < n; ++j) {
+            auto a = row[j];
+            a.w *= mass;
+            if (a.w >= .003f) dst.peak[dst.count++] = a;
+        }
+#endif
+    }
+};
 struct BuildDistribution {
     const View* views;
     const Rotation* rot;
@@ -160,7 +248,8 @@ template <bool mirror> struct ReduceMueller {
 // path never allocates per-detector buffers for directions or Jones data.
 // As in FarField, sum at most 64 patches per FP32 partial field and
 // combine those partial fields in FP64 before forming the intensity.
-template <bool mirror, bool angular> struct ApertureAverage {
+// angular = 0 uniform, 1 prism invariants, 2 observed escaping beams.
+template <bool mirror, int angular> struct ApertureAverage {
     const Packed* pack;
     const int* offsets;
     const View* views;
@@ -168,6 +257,7 @@ template <bool mirror, bool angular> struct ApertureAverage {
     const Light* lights;
     const double2* phi;
     const AzimuthProposal::Distribution* proposals;
+    const BeamLobes* beam;
     Mueller* out;
     int nphi, nt, nout;
     double scale;
@@ -180,7 +270,10 @@ template <bool mirror, bool angular> struct ApertureAverage {
         double c = phi[p].x * a.c - phi[p].y * a.s;
         double s = phi[p].y * a.c + phi[p].x * a.s;
         double weight = 1.;
-        if constexpr (angular) {
+        if constexpr (angular == 2) {
+            const auto& b = beam[idx];
+            weight = b.draw(b.offset + double(p) / nphi, c, s);
+        } else if constexpr (angular == 1) {
             const auto& u = proposals[idx];
             weight = u.draw(u.offset + double(p) / nphi, c, s, true);
         }
@@ -213,7 +306,7 @@ struct DeviceAverage {
     }
     void integrate(FarField& far, const Light* sun, const std::vector<Rotation>& rot,
                    const std::vector<View>& views, int nout, double kH, double units, bool mixed,
-                   Mueller* out, AzimuthProposal prop = {}, bool mirror = true) const {
+                   Mueller* out, AzimuthProposal prop = {}, bool mirror = true, bool beamMode = false) const {
         const int count = int(rot.size()), nphi = azimuth.size;
         Buffer<Rotation> poses(d, count);
         poses.set(rot.data());
@@ -222,26 +315,38 @@ struct DeviceAverage {
 
         // The fused path needs complete warps and short aperture lists.
         // For long lists the tiled kernel provides more parallelism.
+        // Beam-guided sampling must use the same law at all resolutions,
+        // even if the fine level has more than 256 apertures.
         int maxPatches = 0;
         for (int u = 0; u < count; ++u) maxPatches = std::max(maxPatches, far.begin[u + 1] - far.begin[u]);
         const int bulk = (1 << 24) / count / nphi;
-        if (mixed && far.apertures && (nphi & 31) == 0 && nphi <= 512 && maxPatches <= 256 && bulk > 0) {
+        if (mixed && far.apertures && (nphi & 31) == 0 && nphi <= 512 && (maxPatches <= 256 || beamMode) &&
+            bulk > 0) {
             far.preparePacked(kH);
             Buffer<int> offsets(d, count + 1);
             offsets.set(far.begin.data());
             const int span = std::min(int(views.size()), bulk);
+            Buffer<BeamLobes> beam(d, beamMode ? span * count : 0);
             Buffer<AzimuthProposal::Distribution> guide(d, prop.kH ? span * count : 0);
             const double scale = kH * kH / (4. * pi) * units;
             for (int first = 0; first < (int)views.size(); first += span) {
                 int nt = std::min(span, int(views.size()) - first);
                 const View* vs = angles.p + first;
-                if (prop.kH) d.run(nt * count, BuildDistribution{vs, poses.p, sun, nt, prop, guide.p});
+                if (beamMode)
+                    d.run(count * nt, BuildBeams{far.pack.p, offsets.p, vs, poses.p, sun, nt, beam.p});
+                else if (prop.kH)
+                    d.run(nt * count, BuildDistribution{vs, poses.p, sun, nt, prop, guide.p});
                 auto submit = [&](auto m, auto a) {
                     d.run(count * nt * nphi, ApertureAverage<decltype(m)::value, decltype(a)::value>{
                                                  far.pack.p, offsets.p, vs, poses.p, sun, azimuth.p, guide.p,
-                                                 out, nphi, nt, nout, scale * scale / nphi});
+                                                 beam.p, out, nphi, nt, nout, scale * scale / nphi});
                 };
-                if (mirror) {
+                if (beamMode) {
+                    if (mirror)
+                        submit(std::true_type{}, std::integral_constant<int, 2>{});
+                    else
+                        submit(std::false_type{}, std::integral_constant<int, 2>{});
+                } else if (mirror) {
                     if (prop.kH)
                         submit(std::true_type{}, std::true_type{});
                     else
