@@ -4,7 +4,41 @@ using namespace eik;
 void require(bool valid, const char* message) {
     if (!valid) throw std::runtime_error(message);
 }
+static void checkInverse() {
+    // Reference used by the original lattice. Test the endpoint branch,
+    // the two-lobe rule and sharply concentrated conditional densities.
+    for (double width : {.2, .003, 2.e-5, 1.e-7}) {
+        Proposal rule{width, {.6475, .0199}, {.8056, .1422}};
+        for (auto args : {std::array<double, 3>{.055, 0., 0.},
+                          {.52, 0., 0.},
+                          {.045, .07, .15},
+                          {.8, .05, .01},
+                          {.005, .94, .03}}) {
+            const auto [e, a, b] = args;
+            double base = 1. - e - a - b;
+            for (int i = 0; i <= 1024; ++i) {
+                double target = double(i) / 1024., q = target;
+                double weight = rule.invert(q, e, a, b);
+                double l = 0., r = 1.;
+                for (int k = 0; k < 50; ++k) {
+                    double x = .5 * (l + r);
+                    double cdf = x * (base + e * width / (1. + width - x)) + a * rule.spot.cdf(x) +
+                                 b * rule.band.cdf(x);
+                    if (cdf < target)
+                        l = x;
+                    else
+                        r = x;
+                }
+                require(fabs(q - .5 * (l + r)) < 4.e-15 && q > 0. && q < 1., "inverse orientation CDF");
+                double pdf = base + e * rule.density(q) + a * rule.spot.pdf(q) + b * rule.band.pdf(q);
+                require(weight > 0. && fabs(weight / pdf - 1.) < 2.e-14, "incorrect proposal density");
+            }
+        }
+    }
+}
+
 int main() {
+    checkInverse();
     // Check an integral with a known Haar mean in the reduced D6h cell.
     // Vary the proposal, the generator and the optical scale independently.
     for (bool focus : {false, true})

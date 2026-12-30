@@ -99,7 +99,7 @@ struct PrepareSources {
     }
 };
 struct Tile {
-    int first, end, pose;
+    int first, end, pose, single;
 };
 } // namespace eik
 #include "mixed.cuh"
@@ -131,6 +131,10 @@ struct Radiation {
         int j = tile.pose * width + p;
         Jones a = integrate(tile.first, tile.end, detectors[j]);
         Jones& out = result[j];
+        if (tile.single) {
+            out = a;
+            return;
+        }
         atomicAdd(&out.a.r, a.a.r);
         atomicAdd(&out.a.i, a.a.i);
         atomicAdd(&out.b.r, a.b.r);
@@ -161,6 +165,7 @@ struct FarField {
     double packedK = 0.;
     bool apertures = false;
 #endif
+    bool clearResult = false;
     FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount,
              double minAperture = 0., bool projectedPrefix = false, const Light* sun = nullptr,
              int screenCount = 0)
@@ -201,9 +206,14 @@ struct FarField {
         if (!d.cpu) {
             std::vector<Tile> jobs;
             constexpr int span = 64;
-            for (int i = 0; i < batch; ++i)
+            // A single tile owns all detector writes for its incidence.
+            // Zero the buffer only if a group is empty or needs atomics.
+            for (int i = 0; i < batch; ++i) {
+                int n = begin[i + 1] - begin[i];
+                clearResult |= n == 0 || n > span;
                 for (int j = begin[i]; j < begin[i + 1]; j += span)
-                    jobs.push_back({j, std::min(j + span, begin[i + 1]), i});
+                    jobs.push_back({j, std::min(j + span, begin[i + 1]), i, n <= span});
+            }
             tiles.resize(jobs.size());
             tiles.set(jobs.data());
         }
@@ -212,8 +222,8 @@ struct FarField {
         const int stride = (width + 31) / 32 * 32;
         if (tiles.size > INT_MAX / stride)
             throw std::runtime_error("too many detector tiles, reduce --batch");
-        result.clear();
 #ifdef __CUDACC__
+        if (clearResult) result.clear();
         if (mixed) {
             if (packedK != kH) {
                 pack.resize(src.size);

@@ -35,17 +35,55 @@ struct Proposal {
         return s * (1 + s) / (d * d);
     }
     double invert(double& t, double edge, double mass, double tail) const {
-        double lo = 0., hi = 1., base = 1. - edge - mass - tail;
-        for (int i = 0; i < 50; ++i) {
-            double x = .5 * (lo + hi);
-            double f = x * (base + edge * s / (1 + s - x)) + mass * spot.cdf(x) + tail * band.cdf(x);
-            if (f < t)
-                lo = x;
-            else
-                hi = x;
+        const double base = 1. - edge - mass - tail;
+        const bool lobes = mass != 0. || tail != 0.;
+        const auto cdf = [&](double x) {
+            if (!lobes) return x * (base + edge * s / (1. + s - x));
+            return x * (base + edge * s / (1 + s - x)) + mass * spot.cdf(x) + tail * band.cdf(x);
+        };
+        const auto pdf = [&](double x) {
+            return base + edge * density(x) + mass * spot.pdf(x) + tail * band.pdf(x);
+        };
+        // At the backscatter pole F(x)=x[(1-edge)+edge*s/(1+s-x)].
+        // Invert it using the smaller root without subtractive cancellation.
+        double z = 1. - edge + s;
+        double x = 2. * t * (1. + s) / (z + t + sqrt((z - t) * (z - t) + 4. * s * edge * t));
+        if (lobes) {
+            // Additional lobes in the hollow prism. A few safeguarded
+            // Newton steps usually suffice. We verify the cell below.
+            double lo = 0., hi = 1.;
+            for (int i = 0; i < 12; ++i) {
+                double f = cdf(x);
+                if (f < t)
+                    lo = x;
+                else
+                    hi = x;
+                double next = x + (t - f) / pdf(x);
+                if (fabs(next - x) < 3.e-16) break;
+                x = (next > lo && next < hi) ? next : .5 * (lo + hi);
+            }
         }
-        t = .5 * (lo + hi);
-        return base + edge * density(t) + mass * spot.pdf(t) + tail * band.pdf(t);
+        // Keep the 50-bit bisection grid used by saved plans. A candidate
+        // is accepted only if its endpoints bracket t under the same CDF.
+        constexpr double cell = 0x1p-50;
+        double lo = std::clamp(floor(x / cell) * cell, 0., 1. - cell);
+        if (lo > 0. && cdf(lo) >= t)
+            lo -= cell;
+        else if (lo < 1. - cell && cdf(lo + cell) < t)
+            lo += cell;
+        if ((lo > 0. && cdf(lo) >= t) || (lo < 1. - cell && cdf(lo + cell) < t)) {
+            double hi = 1.;
+            lo = 0.;
+            for (int i = 0; i < 50; ++i) {
+                double mid = .5 * (lo + hi);
+                if (cdf(mid) < t)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+        }
+        t = lo + .5 * cell;
+        return lobes ? pdf(t) : base + edge * density(t);
     }
 };
 class Lattice {

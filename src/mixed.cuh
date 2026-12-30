@@ -54,6 +54,18 @@ template <bool projected> struct Pack {
             p.k[1] = pair4(a.kp.y, a.ks.y, w.jac);
             p.k[2] = pair4(a.kp.z, a.ks.z, w.jac);
         }
+        // The Fourier transform of a parallelogram is separable in its
+        // edge coordinates. Test the actual vertices in double, never a
+        // bounding rectangle. A zero vertex count denotes the sinc pair.
+        if (m.n == 4 && fabs((m.v[0].x + m.v[2].x) - (m.v[1].x + m.v[3].x)) < 1.e-14 &&
+            fabs((m.v[0].y + m.v[2].y) - (m.v[1].y + m.v[3].y)) < 1.e-14) {
+            Vec a = (u * (m.v[1].x - m.v[0].x) + v * (m.v[1].y - m.v[0].y)) * .5;
+            Vec b = (u * (m.v[3].x - m.v[0].x) + v * (m.v[3].y - m.v[0].y)) * .5;
+            p.o = vec4((x + a + b) * kH, p.o.w);
+            p.u = vec4(a * kH, 0.);
+            p.v = vec4(b * kH, 0.);
+            return;
+        }
         for (int t = 1; t < m.n; ++t) p.xy[t - 1] = make_float2(m.v[t].x - m.v[0].x, m.v[t].y - m.v[0].y);
 #else
         (void)i;
@@ -79,6 +91,12 @@ __device__ __forceinline__ float2 aperture32(const Packed& p, float3 s) {
     float3 q = {p.d.x - s.x, p.d.y - s.y, p.d.z - s.z};
     float U = product(p.u, q), V = product(p.v, q);
     float2 ph = feature(p.o.w + product(p.o, q));
+    if (p.u.w == 0.f) {
+        float r = fabsf(U) < 1.e-3f ? 1.f - U * U / 6.f : __fdividef(__sinf(U), U);
+        float z = fabsf(V) < 1.e-3f ? 1.f - V * V / 6.f : __fdividef(__sinf(V), V);
+        float k = r * z * p.d.w;
+        return {k * ph.x, k * ph.y};
+    }
     float q2 = U * U + V * V;
     float2 a = {0, 0}, b = {1, 0};
     float h = 0., r = 0., z = 0.;
@@ -158,6 +176,10 @@ template <bool projected> struct Mixed {
             }
         }
         Jones& out = result[j];
+        if (tile.single) {
+            out = {{x.x, x.y}, {x.z, x.w}, {y.x, y.y}, {y.z, y.w}};
+            return;
+        }
         atomicAdd(&out.a.r, double(x.x));
         atomicAdd(&out.a.i, double(x.y));
         atomicAdd(&out.b.r, double(x.z));

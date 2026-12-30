@@ -100,6 +100,18 @@ def lattice(cpu, gpu=None):
         if gpu:
             _, b, _ = run(gpu, *solid, "--batch", 13)
             require(compare(a, b) < 2e-8, "prism streaming versus CPU")
+            # Full rectangular side walls, clipped quadrilaterals and a
+            # six-sided cap in the same reduction. Compare with the
+            # general FP64 contour even on the exactly forward axis.
+            _, mixed, _ = run(gpu, *solid, "--precision", "mixed", "--batch", 13)
+            require(compare(a, mixed) < .001, "mixed sinc and contour transforms")
+            # More than 64 apertures trigger atomic combination of
+            # coherent field tiles, with the last input batch incomplete.
+            long_path = ["--scice-column", "--ka", 270, "--depth", 72, "--mid-depth", 7,
+                         "--orientation-plan", path, "--fast", "--batch", 13]
+            _, a72, _ = run(cpu, *long_path)
+            _, b72, _ = run(gpu, *long_path, "--precision", "mixed")
+            require(compare(a72, b72) < .001, "deep mixed aperture groups")
         ctrl = [*solid, "--mirror-control", "--lattice", "extended"]
         meta, expected, _ = run(cpu, *ctrl, "--batch", 4)
         require(meta["mirror_control"] and meta["lattice"] == "extended", "missing high-order rule")
@@ -162,6 +174,31 @@ def checkpoint(cpu):
         attempt("damaged",32,1,"--resume",path)
         path.write_bytes(data[:len(data)//2])
         attempt("truncated",32,1,"--resume",path)
+
+
+def series(cpu, gpu=None):
+    """The large-column example must stop safely at an insufficient cap."""
+    script = Path(__file__).resolve().parents[1] / "examples" / "scice_columns.py"
+    with tempfile.TemporaryDirectory() as work:
+        d = Path(work) / "run"
+        cmd = [sys.executable, str(script), "--output", str(d)]
+        dry = subprocess.check_output([*cmd, "--dry-run"], text=True).splitlines()
+        require(len(dry) == 20 and all("--scice-column" in line for line in dry)
+                and "--depth 640 " in dry[-1] and not d.exists(), "incorrect series plan")
+        if not gpu:
+            return
+        cmd += ["--binary", str(gpu), "--ka", "1000", "--rtol", "1e-8"]
+        traced = 0
+        for n in (16, 32):
+            job = subprocess.run([*cmd, "--max-orientations", str(n)], text=True, capture_output=True)
+            require(job.returncode and "tolerance not reached" in job.stderr, "ignored series cap")
+            require((d / "1000_back.fem").exists() and not (d / "1000.csv").exists(),
+                    "lost checkpoint or published incomplete series")
+            meta = json.loads((d / "1000_back.json").read_text())
+            require(meta["previous_traced"] == traced and meta["traced"] > 0, "lost previous work")
+            traced += meta["traced"]
+        wrong = subprocess.run([*cmd, "--seed", "0"], text=True, capture_output=True)
+        require(wrong.returncode and "incompatible seed" in wrong.stderr, "accepted wrong series seed")
 
 
 def meshes(cpu, gpu=None):
@@ -361,6 +398,7 @@ def main():
     transition(*sys.argv[1:])
     meshes(*sys.argv[1:])
     checkpoint(cpu)
+    series(*sys.argv[1:])
     lattice(*sys.argv[1:])
     print("CLI checks passed")
 
