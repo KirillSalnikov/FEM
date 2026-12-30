@@ -184,6 +184,7 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
     std::cout << "{\"backend\":\"" << (d.cpu ? "cpu" : "cuda") << "\",";
     describe(std::cout, c, p);
     cache.report(std::cout);
+    std::cout << ",\"incident_fft_parts\":" << t.ringParts << ",\"outgoing_blas_parts\":" << t.polarParts;
     const int64_t evaluations = c.n == 1. ? 0 : (int64_t(parts) * p.ni - cache.stats.reads) * p.ph;
     std::cout << ",\"incident_evaluations\":" << evaluations;
     std::cout << ",\"order_parts\":" << parts << ",\"peak_coefficients\":" << peak;

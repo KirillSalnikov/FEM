@@ -1,7 +1,9 @@
 #pragma once
 #include "mean.cuh"
 #include "project.cuh"
+#include "hemisphere.cuh"
 #include "cache.hpp"
+#include "rings.cuh"
 #include <optional>
 namespace eik::tm {
 inline std::vector<Detector> observationGrid(const Rule& outgoing) {
@@ -115,7 +117,16 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     Buffer<Mode> data(d);
     Buffer<Light> sun(d);
     Buffer<Polar<T>> waves(d, cells(int64_t(rows) * slab * p.ph)), partial(d, size_t(nb) * slab);
+#ifdef __CUDACC__
+    PolarProjection polar(d);
+    if constexpr (std::is_same_v<T, float>) {
+        if (packed && pw.size) polar.init(p.rout, p.no, batch, pw);
+        if (polar.table.size) ++times.polarParts;
+    }
+#endif
     times.projectOut += ms(start);
+    RingFourier<T> rings(d, p, layout, slab);
+    if (rings.tile) ++times.ringParts;
     for (int base = 0; base < p.ni; base += slab) {
         int nr = std::min(p.ni - base, slab), poses = nr * p.ph;
         int skip = p.part ? cache.transfer(p.part, base, nr, waves.p) : 0;
@@ -181,7 +192,13 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
                 times.field += ms(start);
                 start = Clock::now();
                 transform.apply(packed ? nullptr : far.result.p, chunk * p.no);
-                if (pw.size)
+#ifdef __CUDACC__
+                if (polar.table.size) {
+                    if constexpr (std::is_same_v<T, float>)
+                        polar.apply(chunk, transform.output.p, m.keys.p, waves.p, poses, pos + q);
+                } else
+#endif
+                    if (pw.size)
                     dispatch(d, chunk * (rows / 2),
                              OutPairs<T>{transform.output.p, pw.p, m.keys.p, waves.p, poses, pos + q,
                                          rows / 2, p.no});
@@ -202,9 +219,12 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
                 std::vector<double> weights(ti.weight.begin() + base, ti.weight.begin() + base + nr);
                 basis(bi, p.rin, angles, weights, layout.columns.data());
             }
-            dispatch(d, nb * nr,
-                     IncidentFourier<T>{waves.p, m.keys.p, m.bands.p, phi.p, partial.p, nr, p.ph, freq,
-                                        p.vertical});
+            IncidentFourier<T> azimuth{waves.p, m.keys.p, m.bands.p, phi.p,     partial.p,
+                                       nr,      p.ph,     freq,      p.vertical};
+            if (rings.tile)
+                rings.apply(azimuth);
+            else
+                dispatch(d, nb * nr, azimuth);
             dispatch(d, cells(int64_t(tiles.size) * 32),
                      IncidentPolar<T>{partial.p, bi.p + (p.parts == 1 ? base * cols : 0), m.bands.p, tiles.p,
                                       m.value.p, nr, cols, base != 0});

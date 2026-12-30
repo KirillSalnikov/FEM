@@ -141,6 +141,21 @@ class Blas {
             }
         }
     }
+    void project(int ld, int L, int no, int poses, const Polar<float>* x, const float* weights,
+                 Polar<float>* y) {
+        init();
+        int n = 16 * poses;
+        const float alpha = 1, beta = 0;
+        // Batched real products; high orders need fewer degrees.
+        for (int i = 0; i <= L; i += 64) {
+            int count = std::min(L + 1 - i, 64), degrees = i ? ((L - i + 32) & ~31) : ld;
+            const float* p = reinterpret_cast<const float*>(x) + size_t(i) * no * n;
+            const float* w = weights + size_t(i) * no * ld;
+            float* q = reinterpret_cast<float*>(y) + size_t(i) * ld * n;
+            ok(cublasSgemmStridedBatched(h, CUBLAS_OP_N, CUBLAS_OP_T, n, degrees, no, &alpha, p, n, no * n, w,
+                                         ld, no * ld, &beta, q, n, ld * n, count));
+        }
+    }
     template <class T> void pair(int n, int a, int r, const T* x, const T* y, T* z) {
         init();
         static_assert(sizeof(Complex<T>) == 2 * sizeof(T));

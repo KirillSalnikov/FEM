@@ -426,6 +426,10 @@ def transition(cpu, gpu=None):
                  ["--tmatrix", "--order-parts", 10, "--mean-only"],
                  ["--tmatrix", "--wave-cache-mib", 1],
                  ["--tmatrix", "--mean-only", "--order-parts", 2, "--scaled-cache"],
+                 ["--tmatrix", "--mean-only", "--order-parts", 2, "--wave-cache-mib", 8,
+                  "--cache-bits", 13, "--dry-run", "--precision", "mixed"],
+                 ["--tmatrix", "--mean-only", "--order-parts", 2, "--wave-cache-mib", 8,
+                  "--cache-bits", 12, "--scaled-cache", "--dry-run", "--precision", "mixed"],
                  ["--tmatrix", "--mean-only", "--order-parts", 2, "--wave-cache-mib", 1],
                  ["--tmatrix", "--mean-only", "--order-parts", 2, "--wave-cache-mib", 8,
                   "--scaled-cache", "--dry-run", "--precision", "double"],
@@ -477,6 +481,10 @@ def transition(cpu, gpu=None):
         require(.50 < scaled["wave_cache_gib"]/streamed["wave_cache_gib"] < .52
                 and scaled["minimum_buffer_bytes"] == streamed["minimum_buffer_bytes"] + scaled["ring_bytes"],
                 "compressed ring staging estimate")
+        packed = preview(*band, "--order-parts", "3", "--wave-cache-mib", "512", "--cache-bits", "12")
+        require(packed["ring_bytes"] * 260 == scaled["ring_bytes"] * 196 and
+                .38 < packed["wave_cache_gib"]/streamed["wave_cache_gib"] < .39,
+                "12-bit ring staging estimate")
         nodal = preview("--ka", "40", "--scice-column", "--nodal-mean", "--mean-only")
         require(not nodal["constructed"] and nodal["file_payload_bytes"] == 0,
                 "nodal diagnostic should not allocate T coefficients")
@@ -561,19 +569,31 @@ def transition(cpu, gpu=None):
         require(compare(a, b) < 1.e-5 and
                 abs(wide["input_projection_delta"]-small["input_projection_delta"]) < 1.e-5,
                 "packed FFT input across batch boundaries")
-        for limit, extra in [(1, []), (64, []), (64, ["--scaled-cache"])]:
+        require(wide["incident_fft_parts"] == 1, "missing incident Fourier projection")
+        for limit, extra in [(1, []), (64, []), (64, ["--scaled-cache"]), (64, ["--cache-bits", 12])]:
             p, cached, _ = run(gpu, *args, "--order-parts", 3, "--wave-cache-mib", limit, *extra)
             require(p["cache_writes"] > 0 and p["cache_reads"] == 2*p["cache_writes"]
                     and p["cache_bytes"] == p["cache_writes"] * p["ring_bytes"] <= limit*2**20
-                    and bool(p["scaled_cache"]) == bool(extra), "wave cache allocation")
+                    and bool(p["scaled_cache"]) == bool(extra)
+                    and p["cache_bits"] == (12 if 12 in extra else 16 if extra else 0), "wave cache allocation")
             n = p["incidences"]
             require((n < p["incident_evaluations"] < 3*n if limit == 1
                      else p["incident_evaluations"] == n), "wrong number of cached polar rings")
-            require(compare(a, cached) < (3.e-4 if extra else 1.e-5), "cache transfer changed mean")
+            require(compare(a, cached) < (2e-3 if 12 in extra else 3e-4 if extra else 1.e-5),
+                    "cache transfer changed mean")
+        args = ["--ka", 9, "--scice-column", "--depth", 3, "--tmatrix", "--mean-only",
+                "--lin", 64, "--lout", 64, "--theta-points", 7,
+                "--nt", 66, "--nphi", 132, "--nout", 65, "--batch", 13]
+        slow, ref, _ = run(gpu, *args, "--precision", "double")
+        fast, value, _ = run(gpu, *args, "--precision", "mixed")
+        require(slow["outgoing_blas_parts"] == 0 and fast["outgoing_blas_parts"] == 1
+                and compare(value, ref) < 3e-4, "polar BLAS with odd final panel")
 
         # Exercise the warp sum, batched rotations and circular channels
         # on a small object where a separate double host run is inexpensive.
-        for shape, lin, lout in [(["--mu", 0], 48, 24), (["--obj", "examples/tetra.obj"], 7, 12)]:
+        for shape, lin, lout in [(["--mu", 0], 48, 24), (["--obj", "examples/tetra.obj"], 7, 12),
+                                 (["--obj", "examples/tetra.obj", "--symmetry", "none"], 24, 8),
+                                 (["--particle-file", "examples/meshes/tip6.particle"], 24, 8)]:
             args = ["--ka", 4, *shape, "--depth", 2, "--tmatrix", "--check-lin", "--mean-only",
                     "--lin", lin, "--lout", lout, "--theta-points", 9]
             host, expected, _ = run(cpu, *args)
