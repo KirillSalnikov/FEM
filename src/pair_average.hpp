@@ -3,6 +3,7 @@
 #include "prism.cuh"
 #include "far_field.cuh"
 #include "mirror.hpp"
+#include "visibility.hpp"
 #include <chrono>
 #include <omp.h>
 namespace eik {
@@ -136,8 +137,10 @@ inline void trace(Packet* rows, Family family, double theta, int bins, const Sha
                 lights.emplace_back(acos(-c * sin(psi)), atan2(c * cos(psi), -h));
         }
         Transport tr;
-        int m = prism(dev, &shape, lights.data(), count, depth, tau, data, tr, flux, aperture);
-        FarField field(dev, &shape, data, m, count, tr.lastDirect, aperture, true, lights.data());
+        bool hollow = shape.mu > 0.;
+        int m = hollow ? propagate(dev, &shape, lights.data(), count, depth, tau, true, data, tr, flux)
+                       : prism(dev, &shape, lights.data(), count, depth, tau, data, tr, flux, aperture);
+        FarField field(dev, &shape, data, m, count, tr.lastDirect, aperture, !hollow, lights.data());
         for (int i = 0; i < count; ++i) {
             const auto& L = lights[i];
             auto& row = rows[b + i];
@@ -314,19 +317,29 @@ struct PairMean {
     }
 };
 } // namespace pairs
+#include "facet_pairs.hpp"
 // Pilot tables are independent of the production shifts. Both the
 // subtracted field and the exact expectation refer to this same table.
 struct PairControl {
     Buffer<Packet> rays;
+    pairs::FacetControl tilted;
     std::vector<MirrorControl> controls;
     double setupMs = 0.;
-    PairControl(const Config& c, Device& dev, const Shape& shape, double kH, bool fine = false) : rays(dev) {
+    PairControl(const Config& c, Device& dev, const Shape& shape, double kH, bool fine = false)
+        : rays(dev), tilted(dev) {
         if (!c.pairBins || (fine && c.pairFineDepth < 0)) return;
         auto start = std::chrono::steady_clock::now();
-        int n = c.pairBins, nc = std::max(n / 3, 8);
+        int n = c.pairBins, nc = c.mu > 0. ? 0 : std::max(n / 3, 8);
         const int depth = fine ? c.pairFineDepth : c.pairDepth;
         double flux = fine ? (c.three ? c.midFlux : c.minFlux) : c.coarseFlux;
         double aperture = fine ? (c.three ? c.midAperture : c.minAperture) : c.coarseAperture;
+        if (c.mesh.present()) {
+            controls.resize(c.theta.size());
+            tilted.setup(controls, c, shape, kH, dev, depth, flux, aperture);
+            setupMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            return;
+        }
         std::vector<size_t> first;
         size_t count = 0;
         for (double theta : c.theta) {
@@ -354,7 +367,12 @@ struct PairControl {
             }
             controls.push_back(cv);
         }
-        if (!count) return;
+        if (!count) {
+            if (c.mu > 0.) tilted.setup(controls, c, shape, kH, dev, depth, flux, aperture);
+            setupMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            return;
+        }
         if (count > (size_t(1) << 21) || count > dev.budget / (4 * sizeof(Packet)))
             throw std::runtime_error("pair pilot exceeds memory budget, reduce --pair-control");
         std::vector<Packet> entries(count);
@@ -374,7 +392,7 @@ struct PairControl {
                         };
                         if (cv.echo.bins) {
                             solve(dst, pairs::Family::Wall, n);
-                            solve(dst + n, pairs::Family::Cap, nc);
+                            if (nc) solve(dst + n, pairs::Family::Cap, nc);
                         }
                         if (cv.echo.turns) solve(dst + cv.echo.bins + cv.echo.caps, pairs::Family::Turn, n);
                         cv.echo.packets = dst;
@@ -389,6 +407,7 @@ struct PairControl {
         rays.set(entries.data());
         for (size_t i = 0; i < controls.size(); ++i)
             if (controls[i].echo.bins || controls[i].echo.turns) controls[i].echo.packets = rays.p + first[i];
+        if (c.mu > 0.) tilted.setup(controls, c, shape, kH, dev, depth, flux, aperture);
         setupMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
 };

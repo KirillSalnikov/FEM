@@ -149,10 +149,100 @@ static double polar_box(double degrees) {
     check(err < 1.e-9, "polar interference harmonics");
     return err;
 }
+// Independently construct rotations from the two projected coordinates
+// and the spin. The tilted chart depends on the spin itself. Its shear
+// must leave the Haar Jacobian unchanged. Include a mirror of the frame.
+static double facetBox(bool oblique, int sign) {
+    constexpr int bins = 7, index = 5;
+    const Vec n = unit(Vec{.4, -.23, -.88}), u = unit(cross(n, Vec{.81, .06, .47})),
+              v = cross(n, u) * double(sign);
+    double L = 4. * pi, step = 2. * pi / bins;
+    SlabChart t{n, u, v, 93., 76., 0., .5, 0, bins};
+    t.bound = sqrt(1. - L * L * (1. / (t.sx * t.sx) + 1. / (t.sy * t.sy)));
+    if (oblique) {
+        t.oblique = .34;
+        t.z0 = .609;
+        t.z1 = .273;
+    }
+    std::vector<Packet> values(bins);
+    auto& row = values[index];
+    row.keep({.79, .9, 31., {{.7, .1}, {-.21, .17}, {.36, .1}, {.01, -.5}}, .17, -.41});
+    row.keep({.17, .92, -17., {{-.11, .8}, {.26, -.1}, {.2, .1}, {.3, -.6}}, -.22, .35});
+    const auto exact = PairMean::cell(row, step);
+    const auto grid = gauss(40);
+    Mueller ref{};
+    for (auto z : grid) {
+        double psi = step * (index + .5 * (1. + z.t)), a = cos(psi), b = sin(psi);
+        double sb = oblique ? sqrt((t.z0 - t.oblique * t.z1 * a * a) / (1. - t.z1 * a * a)) : 0.;
+        double cb = sqrt(1. - sb * sb);
+        Vec center = n * cb + u * sb, e = u * cb - n * sb;
+        for (auto x : grid)
+            for (auto y : grid) {
+                double X = L * x.t / t.sx, Y = L * y.t / t.sy, D = sqrt(1. - X * X - Y * Y);
+                Vec q = center * D + e * X + v * Y, p;
+                if (oblique) {
+                    Vec v1 = unit(n * (-dot(q, u)) + u * dot(q, n));
+                    Vec v2 = unit(v - q * dot(v, q));
+                    p = v1 * a + v2 * b;
+                } else {
+                    // Transport by Rodrigues' formula around the shortest arc.
+                    Vec w = cross(n, q), p0 = u * a + v * b;
+                    p = p0 + cross(w, p0) + cross(w, cross(w, p0)) * (1. / (1. + D));
+                }
+                Jones field{};
+                double jac = 0.;
+                check(t.sample(q, p * .25, values.data(), field, jac), "facet box lost a rotation");
+                auto m = Mueller::from(field);
+                double weight = x.w * y.w * z.w * L * L * .5 * jac / (D * t.mass);
+                for (int j = 0; j < 16; ++j) ref.m[j] += weight * m.m[j];
+            }
+    }
+    double err = 0.;
+    for (int j = 0; j < 16; ++j) err = std::max(err, fabs(exact.m[j] - ref.m[j]));
+    check(err < 1.e-9, "tilted or flat Haar integral");
+    return err;
+}
+static void snellClosure() {
+    int valid = 0;
+    for (double mu : {.2, .5, .8, .99})
+        for (double D : {.25, .7, 1.3})
+            for (double ri : {1.01, 1.2, 1.3116, 1.6}) {
+                Shape shape(ri, D, mu);
+                pairs::SlabPilot pilot{};
+                pilot.n = shape.f[8].n;
+                pilot.tilt = 16;
+                Vec m = shape.f[16].n, u = -unit(m - pilot.n * dot(m, pilot.n)), v = cross(pilot.n, u);
+                for (double theta : {90., 112., 135., 157., 179., 180.}) {
+                    double h = sin(theta * pi / 360.), c = cos(theta * pi / 360.);
+                    SlabChart t{};
+                    if (!pilot.configure(t, shape, h, c)) continue;
+                    for (int j = 0; j < 21; ++j) {
+                        double psi = 2. * pi * j / 21., sb, cb;
+                        if (!t.centre(cos(psi) * cos(psi), sb, cb)) continue;
+                        Vec q = pilot.n * cb + u * sb, p = (u * cb - pilot.n * sb) * cos(psi) + v * sin(psi);
+                        Vec d = p * c - q * h, out = p * c + q * h;
+                        if (dot(d, pilot.n) >= 0. || dot(out, pilot.n) <= 0.) continue;
+                        // Refraction at a flat interface conserves tangential
+                        // wavevector. Test without reusing the transport code.
+                        auto refract = [&](Vec w, double side) {
+                            Vec tangent = w - pilot.n * dot(w, pilot.n);
+                            return tangent + pilot.n * (side * sqrt(ri * ri - norm2(tangent)));
+                        };
+                        Vec incident = refract(d, -1.), reflected = incident - m * (2. * dot(incident, m));
+                        check(norm2(reflected - refract(out, 1.)) < 1.e-21, "oblique Snell return");
+                        ++valid;
+                    }
+                }
+            }
+    check(valid > 500, "too few tests of the oblique path");
+}
 int main() {
     double worst = 0.;
     // Verify taper, one empty width, rapid phase and the asymptotic
     // branch of Si independently from the packet example.
+    snellClosure();
+    for (int sign : {-1, 1})
+        for (bool oblique : {true, false}) worst = std::max(worst, facetBox(oblique, sign));
     auto nodes = gauss(64);
     for (double a : {0., .001, .8, 2.1})
         for (double b : {.7, 1., 2.})

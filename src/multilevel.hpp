@@ -683,8 +683,9 @@ class Integrator {
         if (d.cpu) out << ",\"cpu_lanes\":" << hostLanes;
         if (c.pairBins)
             out << ",\"pair_bins\":" << c.pairBins << ",\"pair_depth\":" << c.pairDepth
-                << ",\"pair_fine_depth\":" << c.pairFineDepth
-                << ",\"pair_cells\":" << (pairs.rays.size + finePairs.rays.size)
+                << ",\"pair_fine_depth\":" << c.pairFineDepth << ",\"pair_cells\":"
+                << (pairs.rays.size + finePairs.rays.size + pairs.tilted.rows.size +
+                    finePairs.tilted.rows.size)
                 << ",\"pair_ms\":" << (pairs.setupMs + finePairs.setupMs);
         if (c.restore)
             out << ",\"restore_weak\":true,\"max_restored_count\":" << maxima[3]

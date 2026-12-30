@@ -37,6 +37,56 @@ struct Packet {
         return a;
     }
 };
+// A chart of the direction q = (s-d)/(2 sin(theta/2)) near an arbitrary
+// reflecting plane. Transport the bisector p back to its central normal.
+struct SlabChart {
+    Vec n, u, v;
+    double sx, sy, bound, mass;
+    int offset, count;
+    // Internal reflection from an oblique plane and return through
+    // the same entrance. cos(beta) n + sin(beta) u is the central q.
+    // beta depends on the roll of the scattering plane.
+    double oblique = 0., z0 = 0., z1 = 0.;
+    EHD bool centre(double ca2, double& sn, double& cs) const {
+        double e = 1. - z1 * ca2;
+        double t = (z0 - oblique * z1 * ca2) / e;
+        sn = sqrt(fmin(1., fmax(0., t)));
+        cs = sqrt(fmax(0., 1. - sn * sn));
+        return t >= 0. && t <= 1.;
+    }
+    EHD bool sample(Vec q, Vec p, const Packet* data, Jones& field, double& jac) const {
+        double g = dot(q, n);
+        if (oblique > 0.) {
+            double Y = dot(q, v), y = sy * Y;
+            if (fabs(y) >= 4. * pi) return false;
+            double X = dot(q, u), ca = g * dot(p, u) - X * dot(p, n), sa = dot(p, v);
+            double b, a;
+            centre((ca * ca) / fmax(ca * ca + sa * sa, 1.e-100), b, a);
+            double den = g * a + X * b;
+            if (den < bound - 1.e-10) return false;
+            double x = sx * (X * a - g * b);
+            if (fabs(x) >= 4. * pi) return false;
+            double psi = atan2(sa, ca);
+            if (psi < 0.) psi += 2. * pi;
+            double step = 2. * pi / count;
+            int j = lo(int(psi / step), count - 1);
+            field = data[offset + j].field(x, y, psi - step * (j + .5));
+            jac = den * mass;
+            return true;
+        }
+        if (g < bound - 1.e-10) return false;
+        double x = sx * dot(q, u), y = sy * dot(q, v);
+        if (fabs(x) >= 4. * pi || fabs(y) >= 4. * pi) return false;
+        p = p - (n + q) * (dot(n, p) / (1. + g));
+        double psi = atan2(dot(p, v), dot(p, u));
+        if (psi < 0.) psi += 2. * pi;
+        double step = 2. * pi / count;
+        int j = lo(int(psi / step), count - 1);
+        field = data[offset + j].field(x, y, psi - step * (j + .5));
+        jac = g * mass;
+        return true;
+    }
+};
 // One angular row. First the six walls, then both end faces,
 // then directions related by a half-turn about a horizontal axis.
 // All reductions here act on the known D6h symmetry of the pilot.

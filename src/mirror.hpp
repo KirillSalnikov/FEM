@@ -57,6 +57,9 @@ struct MirrorControl {
     int count = 0;
     RingTable echo{};
     Mueller expectation{};
+    const SlabChart* charts = nullptr;
+    const Packet* onFacets = nullptr;
+    int chartCount = 0;
     static MirrorControl mesh(double kH, const std::vector<Face>& faces, double index, double theta,
                               std::vector<MirrorFacet>& active) {
         double h = sin(theta * pi / 360.);
@@ -108,8 +111,20 @@ struct MirrorControl {
         return g * g * sqrt(fmax(0., 1. - u * u - q.z * q.z));
     }
     EHD void remove(Mueller& m, Vec d, Vec s, double factor = 1.) const {
+        if (chartCount) {
+            Vec q = (s - d) * inverseChord;
+            Vec p = d + q * (.5 / inverseChord);
+            constexpr int even[8] = {0, 1, 4, 5, 10, 11, 14, 15};
+            for (int i = 0; i < chartCount; ++i) {
+                Jones z;
+                double weight;
+                if (!charts[i].sample(q, p, onFacets, z, weight)) continue;
+                auto cv = Mueller::from(z);
+                for (int j = 0; j < 8; ++j) m.m[even[j]] -= factor * weight * cv.m[even[j]];
+            }
+        }
         if (!echo.bins) {
-            correct(m, -factor * spike(d, s));
+            if (mean != 0.) correct(m, -factor * spike(d, s));
             if (!echo.turns) return;
         }
         Jones wave{};
@@ -133,7 +148,7 @@ struct MirrorControl {
     EHD void restore(Mueller& m, double factor) const {
         if (!echo.bins) {
             correct(m, factor * mean);
-            if (!echo.turns) return;
+            if (!echo.turns && !chartCount) return;
         }
         constexpr int active[8] = {0, 1, 4, 5, 10, 11, 14, 15};
         for (int j = 0; j < 8; ++j) m.m[active[j]] += factor * expectation.m[active[j]];

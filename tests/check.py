@@ -141,7 +141,34 @@ def pair_control(*binaries):
                       ("--pair-control", 4, "--diffraction", "surface"),
                       ("--pair-control", 4, "--pair-depth", 9)]:
             run(binaries[0], *opts[:-2], *extra, fail=True)
-        run(binaries[0], "--mu", .8, "--ka", 1000, "--fullauto", "--pair-control", 16, fail=True)
+        # A nonempty oblique pilot must also exist for an isolated pole.
+        # Compare equal sample prefixes including all corrections.
+        for shape in [("--mu", .8, "--diameter", .7),
+                      ("--particle", 3, 1.7503048374984227, 1, "--rosette-joined"),
+                      ("--particle-file", "examples/meshes/cube.particle"),
+                      ("--particle-file", "examples/meshes/elbow.particle")]:
+            def schedule(angles):
+                plan.write_text("theta_deg,N_level0,N_level1,N_level2,phi_points\n" +
+                                "".join(f"{angle},8,8,8,8\n" for angle in angles))
+            for j, binary in enumerate(binaries):
+                schedule([0, 80, 138, 175, 179, 180])
+                common = [*shape, *opts[1:]]
+                common[common.index("--depth")+1] = 4
+                common[common.index("--low-depth")+1] = 2
+                common[common.index("--mid-depth")+1] = 3
+                meta, dual, _ = run(binary, *common, "--pair-depth", 2, "--pair-fine-depth", 3)
+                base, out, _ = run(binary, *common, "--pair-depth", 3)
+                require(base["pair_cells"] > 0 and meta["pair_cells"] == 2 * base["pair_cells"],
+                        "missing facet pilot " + str(shape))
+                require(compare(out, dual) < 3e-8, "pair controls fail to telescope " + str(shape))
+                schedule([180])
+                pole, isolated, _ = run(binary, *common, "--pair-depth", 3)
+                require(pole["pair_cells"] > 0 and compare(out[-1:], isolated) < 3e-8,
+                        "isolated pole " + str(shape))
+                if j == 0:
+                    reference = out
+                else:
+                    require(compare(out, reference) < 3e-8, "facet controls CPU/CUDA " + str(shape))
         for extra in [("--mu", .8), ("--symmetry", "none"), ("--theta-range", 0, 174)]:
             run(binaries[0], "--ka", 1000, "--fullauto", "--sampling", "cone", *extra, fail=True)
 
@@ -774,7 +801,7 @@ def main():
         for method in ["surface", "projected"]:
             slab(binary, method)
     for args in [("--allocation", "individual"), ("--fullauto", "--allocation", "unknown"),
-                 ("--fullauto", "--mirror-control"), ("--fullauto", "--lattice", "unknown"),
+                 ("--fullauto", "--mirror-control", "--diffraction", "surface"), ("--fullauto", "--lattice", "unknown"),
                  ("--scice-column", "--mu", 0), ("--scice-column", "--ka-list", "1000,2000"),
                  ("--fullauto", "--sampling", "prism"), ("--fullauto", "--mid-depth", 7),
                  ("--caps", "whole"), ("--caps", "unknown"), ("--fullauto", "--orientations", 4), ("--fullauto", "--max-orientations", 15),

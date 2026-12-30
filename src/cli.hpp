@@ -12,7 +12,8 @@
 #include <vector>
 
 namespace eik {
-inline constexpr const char* usage = R"(FEM | coherent diffraction by a solid or hollow hexagonal column
+inline constexpr const char* usage =
+    R"(FEM | coherent diffraction by columns, six-bullet rosettes and imported meshes
   fem --particle 10 1 0.7 48.81407483429036 --k-eq 200 --ri 1.3116 0
       --wavelength-um 0.532 --beta 53.1 --gamma 13.7 --output results/column
 
@@ -68,8 +69,8 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --lattice balanced|extended|mbs|owen   rank-1 or Owen-Sobol (default balanced)
   --allocation shared|individual    grow all active rows together or separately (shared)
   --mirror-control          specular control on prism walls or exposed mesh faces
-  --pair-control N          analytic beam pairs on a solid prism, N pilot bins
-                            per angle (try 128, implies --mirror-control)
+  --pair-control N          analytic beam pairs for projected diffraction, N pilot bins
+                            per family (try 64-128, implies --mirror-control)
   --pair-depth N            pilot reflection cap (default min(6,low depth))
   --pair-fine-depth N       build a separate pilot for higher levels
   --restore-weak            add a paired level without flux and aperture screens
@@ -549,8 +550,8 @@ struct Config {
                      (caps == "auto" && (scice || fast || tm.enabled || tirCycles > 0 || pairBins)));
         if ((pairDepth >= 0 || pairFineDepth >= 0) && !pairBins)
             throw std::invalid_argument("pilot depths require --pair-control");
-        if (pairBins && !wholeCaps)
-            throw std::invalid_argument("--pair-control requires a built-in solid prism with whole caps");
+        if (pairBins && !wholeCaps && mu == 0. && !mesh.present())
+            throw std::invalid_argument("--pair-control on a solid built-in column requires whole caps");
         if (minRestored && (!adaptive || !restore || !powerOfTwo(minRestored) || minRestored > maxSamples))
             throw std::invalid_argument("--min-restored needs --fullauto --restore-weak and a power of two "
                                         "within --max-orientations");
@@ -596,9 +597,8 @@ struct Config {
             if (coarseFlux < 0. || coarseAperture < 0. || !std::isfinite(coarseAperture * coarseAperture) ||
                 (!projected && coarseAperture != 0.))
                 throw std::invalid_argument("invalid control thresholds for diffraction model");
-            if (mirrorControl && (mu != 0. || !projected))
-                throw std::invalid_argument(
-                    "mirror control needs a solid prism or file geometry with projected diffraction");
+            if (mirrorControl && !projected)
+                throw std::invalid_argument("mirror control requires projected diffraction");
             if ((sampling == "prism" || coneFocus) && mu != 0.)
                 throw std::invalid_argument("prism sampling requires a solid column");
             prismFocus =
