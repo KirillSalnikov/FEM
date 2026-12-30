@@ -1,11 +1,63 @@
 #include "lattice.hpp"
+#include "prism.cuh"
 #include <iostream>
 
 using namespace eik;
 static void check(bool valid, const char* text) {
     if (!valid) throw std::runtime_error(text);
 }
+// The shortcut is legal only for convex wall-to-wall propagation.
+// Compare its continuous Fourier integrals with generic clipping and
+// check that a reported full hit cannot coexist with another exit.
+static void exits(const Shape& prism) {
+    std::mt19937 rng(761);
+    std::uniform_real_distribution<double> h(0., 1.);
+    int full = 0, partial = 0;
+    for (int i = 0; i < 1000; ++i) {
+        Vec d = Light(acos(1. - 2. * h(rng)), 2. * pi * h(rng)).d;
+        for (int origin : {0, 6, 7, 8, 9, 10, 11, 12}) {
+            const auto& f = prism.f[origin];
+            if (dot(d, f.n) >= -1.e-10) continue;
+            Mask input;
+            sunlight(prism, origin, d, input);
+            if (i % 2) {
+                input.crop(Line{1., 0., -.25});
+                input.crop(Line{-1., 0., .75});
+                input.crop(Line{0., 1., -.25});
+                input.crop(Line{0., -1., .75});
+            }
+            double area = 0.;
+            bool complete = false;
+            int hits = 0;
+            for (int j : {0, 6, 7, 8, 9, 10, 11, 12}) {
+                const auto& g = prism.f[j];
+                if (dot(d, g.n) <= 1.e-12) continue;
+                Mask m, ref;
+                ref.copy_active(input);
+                push(f, g, d, dot(g.n, d), ref);
+                bool hit = prismExit(f, g, d, input, m);
+                double a = m.area();
+                check(fabs(a - ref.area()) < 1.e-10, "convex exit area");
+                if (a > 1.e-13) {
+                    auto integral = [](const Mask& p) {
+                        return aperture(p, 22., -18.) * cis(22. * p.v[0].x - 18. * p.v[0].y);
+                    };
+                    check((integral(ref) - integral(m)).sq() < 1.e-20, "convex exit aperture");
+                    ++hits;
+                }
+                complete |= hit;
+                area += a * g.jacobian() * dot(g.n, d);
+            }
+            check(!complete || hits <= 1, "premature end of candidate search");
+            check(fabs(area + input.area() * f.jacobian() * dot(f.n, d)) < 1.e-10, "projected area balance");
+            full += int(complete);
+            partial += int(hits > 1);
+        }
+    }
+    check(full > 0 && partial > 0, "exit test coverage");
+}
 int main() {
+    for (double ratio : {.075, .7, 1.8}) exits(Shape(1.3116, ratio, 0., true));
     for (double ka : {20., 200., 500., 760., 1000., 2000., 7000., 10000.}) {
         auto body = Dimensions::scice(ka, .532);
         const double ratio = body.diameter / body.height;

@@ -12,7 +12,7 @@ __device__ inline float4 vec4(Vec a, double b) {
 __device__ inline float4 pair4(Z a, Z b, double c) {
     return make_float4(a.r * c, a.i * c, b.r * c, b.i * c);
 }
-struct Pack {
+template <bool projected> struct Pack {
     const Shape* model;
     const Mode* mode;
     const Source* source;
@@ -35,13 +35,25 @@ struct Pack {
         p.u = vec4(u * kH, m.n);
         p.v = vec4(v * kH, 0.);
         p.d = vec4(d, signed_area(m));
-        auto& a = w.current;
-        p.j[0] = pair4(a.jp.x, a.js.x, w.jac);
-        p.j[1] = pair4(a.jp.y, a.js.y, w.jac);
-        p.j[2] = pair4(a.jp.z, a.js.z, w.jac);
-        p.k[0] = pair4(a.kp.x, a.ks.x, w.jac);
-        p.k[1] = pair4(a.kp.y, a.ks.y, w.jac);
-        p.k[2] = pair4(a.kp.z, a.ks.z, w.jac);
+        if constexpr (projected) {
+            // For an air wave store u=normal x p and v=normal x s
+            // once, followed by the two rows of its Jones matrix.
+            Frame axes = frame(w.carrier);
+            Vec normal = w.shadow ? w.carrier : f.n;
+            p.j[0] = vec4(cross(normal, axes.p), 0.);
+            p.j[1] = vec4(cross(normal, axes.s), 0.);
+            auto a = mode[w.index].wave.value;
+            p.k[0] = pair4(a.a, a.b, w.jac);
+            p.k[1] = pair4(a.c, a.d, w.jac);
+        } else {
+            auto& a = w.current;
+            p.j[0] = pair4(a.jp.x, a.js.x, w.jac);
+            p.j[1] = pair4(a.jp.y, a.js.y, w.jac);
+            p.j[2] = pair4(a.jp.z, a.js.z, w.jac);
+            p.k[0] = pair4(a.kp.x, a.ks.x, w.jac);
+            p.k[1] = pair4(a.kp.y, a.ks.y, w.jac);
+            p.k[2] = pair4(a.kp.z, a.ks.z, w.jac);
+        }
         for (int t = 1; t < m.n; ++t) p.xy[t - 1] = make_float2(m.v[t].x - m.v[0].x, m.v[t].y - m.v[0].y);
 #else
         (void)i;
@@ -113,7 +125,7 @@ __device__ __forceinline__ float4 accumulate(float4 sum, float4 a, float2 b) {
 __device__ __forceinline__ float3 f32(Vec a) {
     return make_float3(a.x, a.y, a.z);
 }
-struct Mixed {
+template <bool projected> struct Mixed {
     const Packed* in;
     const Tile* tiles;
     const Detector* detectors;
@@ -131,8 +143,19 @@ struct Mixed {
         for (int h = tile.first; h < tile.end; ++h) {
             const auto& w = in[h];
             auto iq = aperture32(w, u);
-            x = accumulate(x, proj(w, a, c), iq);
-            y = accumulate(y, proj(w, b, a), iq);
+            if constexpr (projected) {
+                // The projected current map has the form [p,-q; q,p]
+                // for both input polarizations, including the shadow.
+                float p = product(w.j[1], a) - product(w.j[0], b);
+                float q = product(w.j[0], a) + product(w.j[1], b);
+                float4 r = axpy(w.k[0], p, axpy(w.k[1], -q, {}));
+                float4 t = axpy(w.k[0], q, axpy(w.k[1], p, {}));
+                x = accumulate(x, r, iq);
+                y = accumulate(y, t, iq);
+            } else {
+                x = accumulate(x, proj(w, a, c), iq);
+                y = accumulate(y, proj(w, b, a), iq);
+            }
         }
         Jones& out = result[j];
         atomicAdd(&out.a.r, double(x.x));

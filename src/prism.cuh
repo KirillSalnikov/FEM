@@ -22,6 +22,43 @@ struct StartMesh {
         dst.put(i, {l.d, 0., incident(l)}, m);
     }
 };
+// Convexity ensures t >= 0. For a solid hexagon the only exits are the
+// opposite cap and the six rectangular walls. A half-space containing
+// every sender vertex contains the entire affine image. Only cut against
+// the remaining edges. A complete image finishes the candidate search.
+EHD bool prismExit(const Face& f, const Face& g, Vec d, const Mask& input, Mask& m) {
+    Projection h(f, g, d, dot(g.n, d));
+    unsigned outside = 15u, touched = 0u;
+    for (int i = 0; i < input.n; ++i) {
+        UV v = input.v[i];
+        double x = h.x(v), y = h.y(v);
+        unsigned bits =
+            unsigned(x < 0.) | (unsigned(y < 0.) << 1) | (unsigned(x > 1.) << 2) | (unsigned(y > 1.) << 3);
+        outside &= bits;
+        touched |= bits;
+    }
+    if (outside) {
+        m.n = 0;
+        return false;
+    }
+    if (!touched && !g.hex) {
+        m.n = input.n;
+        for (int i = 0; i < m.n; ++i) m.v[i] = {h.x(input.v[i]), h.y(input.v[i])};
+        return true;
+    }
+    m.copy_active(input);
+    if (g.hex)
+        h.hexagon(m);
+    else {
+        const Line one{0., 0., 1.};
+        if (touched & 1u) m.crop(h.x);
+        if (touched & 2u) m.crop(h.y);
+        if (touched & 4u) m.crop(one - h.x);
+        if (touched & 8u) m.crop(one - h.y);
+    }
+    h.project(m);
+    return false;
+}
 template <bool imported> struct WalkPrism {
     const Shape* model;
     const Mode* front;
@@ -63,15 +100,23 @@ template <bool imported> struct WalkPrism {
         Bounds bound = Bounds::of(f, m);
         int cap = next.d.z > 0. ? 0 : 12;
         for (int k = 0; k < (imported ? count : 7); ++k) {
-            int face = imported ? k : (k < 6 ? 6 + k : cap);
+            // Try the opposite wall first, then its neighbours. All six
+            // are still tested whenever an aperture is split.
+            int delta = (k & 1) ? -(k + 1) / 2 : k / 2;
+            int face = imported ? k : (k < 6 ? 6 + (from + 3 + delta) % 6 : cap);
             if (face == from) continue;
             const auto& g = imported ? model->panels[face] : model->f[face];
             if (!intersects(g, next.d, true, bound)) continue;
             Mask target;
-            target.copy_active(m);
-            push(f, g, next.d, dot(g.n, next.d), target);
+            bool complete = false;
+            if constexpr (imported) {
+                target.copy_active(m);
+                push(f, g, next.d, dot(g.n, next.d), target);
+            } else
+                complete = prismExit(f, g, next.d, m, target);
             if (target.n > Mask::limit || target.area() > 1.e-17)
                 inside.put(u.panel - from + face, next, target);
+            if (complete) break;
         }
     }
 };

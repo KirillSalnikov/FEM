@@ -54,15 +54,23 @@ EHD int split(const Face& f, Vec d, double n, Branch* out) {
     const double z = 1. - (ni * ni / (nt * nt)) * norm2(tang);
     const Z ct = z > 0 ? Z{sqrt(z), 0.} : Z{0., sqrt(-z)};
     const Z a{ni * ci, 0}, b{nt * ci, 0}, p = ct * ni, q = ct * nt;
-    const Z rp = (b - p) / (b + p), rs = (a - q) / (a + q);
-    const Z tp = (a * 2.) / (b + p), ts = (a * 2.) / (a + q);
-    Jones A = change({cross(s, d), s}, frame(d));
+    // Each reflected/transmitted pair has a common Fresnel denominator.
+    // The change between two oriented transverse frames is an SO(2)
+    // rotation. Its second row determines the first one.
+    const Z ip = Z{1., 0.} / (b + p), is = Z{1., 0.} / (a + q);
+    const Z rp = (b - p) * ip, rs = (a - q) * is;
+    const Z tp = ip * (2. * a.r), ts = is * (2. * a.r);
+    Frame input = frame(d);
+    double ca = dot(s, input.s), sa = dot(s, input.p);
     const int count = z > 1.e-24 ? 2 : 1;
     for (int k = 0; k < count; ++k) {
         Vec v = k ? unit(tang * (ni / nt) + f.n * (ice ? ct.r : -ct.r)) : unit(d - f.n * (2. * dn));
-        Jones B = change(frame(v), {cross(s, v), s});
-        Jones D{k ? tp : rp, {0, 0}, {0, 0}, k ? ts : rs};
-        out[k] = {v, B * D * A, k ? !ice : ice, dot(d * ni - v * (k ? nt : ni), f.a)};
+        Frame basis = frame(v);
+        double cb = dot(s, basis.s), sb = dot(s, basis.p);
+        Z am = k ? tp : rp, bm = k ? ts : rs;
+        Z u = am * ca, w = am * (-sa), e = bm * sa, y = bm * ca;
+        Jones op{u * cb + e * sb, w * cb + y * sb, e * cb - u * sb, y * cb - w * sb};
+        out[k] = {v, op, k ? !ice : ice, dot(d * ni - v * (k ? nt : ni), f.a)};
     }
     return count;
 }

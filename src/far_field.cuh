@@ -159,11 +159,15 @@ struct FarField {
 #ifdef __CUDACC__
     Buffer<Packed> pack{d};
     double packedK = 0.;
+    bool apertures = false;
 #endif
     FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount,
              double minAperture = 0., bool projectedPrefix = false, const Light* sun = nullptr,
              int screenCount = 0)
         : d(dev), shape(s), rows(data.p), begin(batch + 1), src(dev), tiles(dev), det(dev), result(dev) {
+#ifdef __CUDACC__
+        apertures = shadowCount > 0;
+#endif
         int physical = n;
         if (screenCount) {
             if (!projectedPrefix || !sun || shadowCount <= 0 || shadowCount > n)
@@ -213,10 +217,16 @@ struct FarField {
         if (mixed) {
             if (packedK != kH) {
                 pack.resize(src.size);
-                d.run(src.size, Pack{shape, rows, src.p, pack.p, kH});
+                if (apertures)
+                    d.run(src.size, Pack<true>{shape, rows, src.p, pack.p, kH});
+                else
+                    d.run(src.size, Pack<false>{shape, rows, src.p, pack.p, kH});
                 packedK = kH;
             }
-            d.run(tiles.size * stride, Mixed{pack.p, tiles.p, det.p, result.p, width, stride});
+            if (apertures)
+                d.run(tiles.size * stride, Mixed<true>{pack.p, tiles.p, det.p, result.p, width, stride});
+            else
+                d.run(tiles.size * stride, Mixed<false>{pack.p, tiles.p, det.p, result.p, width, stride});
             return;
         }
 #else

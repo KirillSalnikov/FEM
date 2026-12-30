@@ -138,38 +138,50 @@ EHD void sunlight(const Shape& s, int i, Vec d, Mask& m) {
 }
 // Orthographic projection and target aperture. Projection is applied
 // after clipping in sender coordinates to handle grazing transitions.
-EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m) {
-    const Line t{-dot(f.u, g.n) / dn, -dot(f.v, g.n) / dn, dot(g.a - f.a, g.n) / dn};
-    Vec off = f.a + d * t.c, du = f.u + d * t.a, dv = f.v + d * t.b;
-    auto q = g.project(off);
-    Line x{dot(du, g.dualU), dot(dv, g.dualU), q.x};
-    Line y{dot(du, g.dualV), dot(dv, g.dualV), q.y};
-    const Line one{0., 0., 1.};
-    m.crop(t);
-    if (g.hex) {
+struct Projection {
+    Line t, x, y;
+    EHD Projection(const Face& f, const Face& g, Vec d, double dn) {
+        t = {-dot(f.u, g.n) / dn, -dot(f.v, g.n) / dn, dot(g.a - f.a, g.n) / dn};
+        Vec off = f.a + d * t.c, du = f.u + d * t.a, dv = f.v + d * t.b;
+        auto q = g.project(off);
+        x = {dot(du, g.dualU), dot(dv, g.dualU), q.x};
+        y = {dot(du, g.dualV), dot(dv, g.dualV), q.y};
+    }
+    EHD void hexagon(Mask& m) const {
         // |2x - 1| + |y - 1/2| <= 1 and 0 <= y <= 1.
         m.crop(y);
-        m.crop(one - y);
+        m.crop(Line{0., 0., 1.} - y);
         Line x2{2. * x.a, 2. * x.b, 2. * x.c};
         m.crop(Line{0., 0., 2.5} - x2 - y);
         m.crop(x2 - (-y) - Line{0., 0., .5});
         m.crop(Line{0., 0., 1.5} - x2 - (-y));
         m.crop(x2 - y - Line{0., 0., -.5});
-    } else {
-        m.crop(x);
-        m.crop(y);
+    }
+    EHD void project(Mask& m) const {
+        if (m.good())
+            for (int k = 0; k < m.n; ++k) {
+                UV p = m.v[k];
+                m.v[k] = {x(p), y(p)};
+            }
+    }
+};
+EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m) {
+    Projection h(f, g, d, dn);
+    const Line one{0., 0., 1.};
+    m.crop(h.t);
+    if (g.hex)
+        h.hexagon(m);
+    else {
+        m.crop(h.x);
+        m.crop(h.y);
         if (g.tri)
-            m.crop(one - x - y);
+            m.crop(one - h.x - h.y);
         else {
-            m.crop(one - x);
-            m.crop(one - y);
+            m.crop(one - h.x);
+            m.crop(one - h.y);
         }
     }
-    if (m.good())
-        for (int k = 0; k < m.n; ++k) {
-            UV p = m.v[k];
-            m.v[k] = {x(p), y(p)};
-        }
+    h.project(m);
 }
 // The two removed volumes are convex pyramids. A projected edge is
 // part of the silhouette iff the two adjacent normals straddle d.
