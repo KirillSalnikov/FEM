@@ -19,6 +19,8 @@ bin build:
 	mkdir -p $@
 bin/fem_cpu: src/main.cpp $(HEADERS) Makefile | bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fopenmp $< -o $@
+bin/pole_jones: tools/pole_jones.cpp $(HEADERS) Makefile | bin
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fopenmp $< -o $@
 bin/fem_cuda: src/main.cpp $(HEADERS) Makefile | bin
 	$(NVCC) -x cu $(CPPFLAGS) $(NVFLAGS) -std=c++17 -arch=sm_$(ARCH) -ccbin $(HOST) -Xcompiler -fopenmp $< -o $@ -lcufft -lcublas
 build/test_%: tests/test_%.cpp $(HEADERS) Makefile | build
