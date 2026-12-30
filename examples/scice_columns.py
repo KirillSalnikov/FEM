@@ -25,6 +25,21 @@ def command(opt, ka, pole, prefix):
         # Keep a deeper paired sample at exact backscatter even when the
         # first few shifts happen to give an unusually small difference.
         flags.extend(["--min-restored", str(min(2048, opt.limit))])
+    grid = ["--theta-range", "180" if pole else "0", "180" if pole else "179",
+            "--theta-points", "1" if pole else "180", "--phi-points", "1" if pole else "64"]
+    if getattr(opt, "min_plans", None):
+        plan = opt.min_plans / (prefix.name + "_min.csv")
+        if not plan.is_file():
+            raise ValueError(f"{plan}: missing minimum plan")
+        with plan.open(newline="") as stream:
+            data = list(csv.reader(stream))
+        expected = ["theta_deg", "N_level0", "N_level1", "N_level2", "N_level3", "phi_points"]
+        angles = [180] if pole else list(range(180))
+        if (not data or data[0] != expected or len(data) != len(angles)+1
+                or any(len(row) != 6 or float(row[0]) != angle or int(row[-1]) != (1 if pole else 64)
+                       for angle, row in zip(angles, data[1:]))):
+            raise ValueError(f"{plan}: different angular grid")
+        grid = ["--min-plan", str(plan)]
     return [str(opt.binary.resolve()), *flags, "--ka", str(ka), "--scice-column",
             "--ri", "1.3116", "0", "--wavelength-um", ".532",
             "--fullauto", "--fast", "--precision", "mixed", "--seed", str(opt.seed),
@@ -35,8 +50,7 @@ def command(opt, ka, pole, prefix):
             "--coarse-flux", "1e-4", "--coarse-aperture", "2e-4",
             "--mid-flux", "1e-6", "--mid-aperture", "3e-6",
             "--min-flux", "1e-8", "--min-aperture", "2e-7",
-            "--theta-range", "180" if pole else "0", "180" if pole else "179",
-            "--theta-points", "1" if pole else "180", "--phi-points", "1" if pole else "64",
+            *grid,
             "--save-replicas", "--resume" if state.exists() else "--checkpoint", str(state),
             "--output", str(prefix.with_suffix(".csv"))]
 
@@ -90,7 +104,9 @@ def compute(opt, ka, pole):
     report = prefix.with_suffix(".json")
     if report.is_file() and prefix.with_suffix(".csv").is_file():
         saved = read_part(prefix, ka, pole, opt)
-        if saved:
+        if saved and getattr(opt, "min_plans", None) and not prefix.with_suffix(".fem").is_file():
+            raise ValueError(f"{prefix}: refinement requires the original .fem checkpoint")
+        if saved and not getattr(opt, "min_plans", None):
             print(f"{prefix}: using completed part", flush=True)
             return saved
     start = time.monotonic()
@@ -122,8 +138,11 @@ def main():
     parser.add_argument("--max-orientations", dest="limit", type=int, default=33554432)
     parser.add_argument("--restore-weak", action="store_true",
                         help="correct flux and aperture screening, upgrading existing checkpoints in place")
+    parser.add_argument("--min-plans", type=Path, help="directory with lower bounds from verify_scice.py")
     parser.add_argument("--dry-run", action="store_true", help="print both commands without starting FEM")
     opt = parser.parse_args()
+    if opt.min_plans and not opt.restore_weak:
+        parser.error("--min-plans requires --restore-weak")
     if not 0 < opt.rtol < 1:
         parser.error("--rtol must be a positive fraction less than 1")
     if not 16 <= opt.limit <= 67108864 or opt.limit & (opt.limit - 1):

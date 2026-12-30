@@ -423,6 +423,20 @@ class Integrator {
             }
             std::cerr << "Reusing " << priorTraced << " prior incidences from " << c.state << '\n';
         }
+        // A saved angle may have passed the original test. Reopen
+        // only those where the requested lower bound exceeds its work.
+        if (c.minimumPlan) {
+            for (size_t j = 0; j < rows.size(); ++j) {
+                auto& t = target[j];
+                const auto& m = c.counts[j];
+                if (m.coarse > t.coarse || m.middle > t.middle || m.fine > t.fine || m.restored > t.restored)
+                    active[j] = true;
+                t.coarse = std::max(t.coarse, m.coarse);
+                t.middle = std::max(t.middle, m.middle);
+                t.fine = std::max(t.fine, m.fine);
+                t.restored = std::max(t.restored, m.restored);
+            }
+        }
         std::vector<Precision> err(rows.size());
         for (;;) {
             ++rounds;

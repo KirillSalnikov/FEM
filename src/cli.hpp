@@ -53,6 +53,7 @@ Transition matrix (one size, default projected, depth 8)
 
 Isotropic orientation integration (one size, default projected, depth 24)
   --fullauto               adapt sample counts for each requested theta
+  --min-plan FILE          minimum dyadic counts by angle in --fullauto (also --resume)
   --rtol R                 pointwise statistical target (0.01 means 1 percent)
   --max-orientations N     limit per shift, power of two (131072)
   --orientation-plan CSV   fixed counts per angle, e.g. a previous _plan.csv
@@ -137,6 +138,7 @@ struct Config {
     int maxSamples = 131072, lowDepth = 4, minRestored = 0;
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
+    bool minimumPlan = false;
     Mesh mesh;
     Domain domain;
     bool useSymmetry = true;
@@ -372,7 +374,10 @@ struct Config {
             } else if (k == "--min-restored") {
                 autoSetting = true;
                 minRestored = integer(next(), 16, 67108864);
-            } else if (k == "--orientation-plan") {
+            } else if (k == "--orientation-plan" || k == "--min-plan") {
+                if (!plan.empty()) throw std::invalid_argument("specify only one orientation plan");
+                minimumPlan = k == "--min-plan";
+                if (minimumPlan) autoSetting = true;
                 plan = next();
                 if (plan.empty()) throw std::invalid_argument("empty orientation plan path");
             } else if (k == "--lattice") {
@@ -465,11 +470,12 @@ struct Config {
                                         "within --max-orientations");
         if (restore && adaptive && !minRestored) minRestored = std::min(maxSamples, 128);
         if (autoSetting && !adaptive)
-            throw std::invalid_argument("--rtol, --max-orientations and --allocation require --fullauto");
+            throw std::invalid_argument("adaptive controls (--rtol, --max-orientations, --allocation, "
+                                        "--min-plan, --min-restored) require --fullauto");
         if (mlSetting && !multilevel())
             throw std::invalid_argument("use --fullauto or --orientation-plan with the selected settings");
         if (multilevel()) {
-            if (sweep || fixed || azimuthSet || (adaptive && !plan.empty()))
+            if (sweep || fixed || azimuthSet || (adaptive && !minimumPlan && !plan.empty()))
                 throw std::invalid_argument("choose just one orientation mode");
             if (!plan.empty() && (grid || uniform || phiSet))
                 throw std::invalid_argument("the plan already specifies theta and phi counts");
@@ -563,9 +569,16 @@ struct Config {
         if (!projected && minAperture != 0.)
             throw std::invalid_argument("--min-aperture requires --diffraction projected");
         if (multilevel() && sizes.size() != 1) throw std::invalid_argument("pass one size per lattice run");
-        if (!plan.empty())
+        if (!plan.empty()) {
             readPlan();
-        else if (grid) {
+            if (minimumPlan) {
+                if (three != fast)
+                    throw std::invalid_argument("minimum plan levels must match --fast and --restore-weak");
+                for (const auto& row : counts)
+                    if (row.coarse > maxSamples || (three && row.middle < row.fine))
+                        throw std::invalid_argument("minimum plan exceeds the cap or has non-nested counts");
+            }
+        } else if (grid) {
             if (uniform) throw std::invalid_argument("choose a theta file or a uniform grid");
             std::ifstream in(filename);
             if (!in) throw std::invalid_argument("cannot read " + filename);

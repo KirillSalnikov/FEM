@@ -178,6 +178,32 @@ def lattice(cpu, gpu=None):
         require(not any(x for row in zero for x in row[2:]), "transparent medium")
 
 
+def minimum_plan(cpu):
+    """Only grow the requested row in an already converged solution."""
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        rule = folder / "floors.csv"
+        header = "theta_deg,N_level0,N_level1,N_level2,phi_points\n"
+        state = folder / "avg.fem"
+        opt = ["--scice-column", "--ka", 3, "--fast", "--depth", 4,
+               "--fullauto", "--rtol", .8, "--allocation", "individual", "--max-orientations", 2048]
+        meta, old, _ = run(cpu, *opt, "--phi-points", 1, "--theta-points", 2, "--checkpoint", state)
+        require(meta["converged"], "loose reference failed")
+        for bad in ["0,4096,128,128,1", "0,256,64,128,1"]:
+            rule.write_text(header + bad + "\n")
+            run(cpu, *opt, "--min-plan", rule, fail=True)
+        rule.write_text(header + "0,1024,128,128,1\n180,1024,256,128,1\n")
+        run(cpu, *opt, "--min-plan", rule, "--theta-points", 2, fail=True)
+        flags = [*opt, "--min-plan", rule, "--resume", state]
+        meta, grown, _ = run(cpu, *flags)
+        require(meta["traced"] == 8*128 and old[0] == grown[0], "extra orientations or changed frozen row")
+        _, fixed, _ = run(cpu, "--scice-column", "--ka", 3, "--fast", "--depth", 4,
+                          "--orientation-plan", rule)
+        require(compare(grown, fixed) < 1.e-10, "minimum plan weights")
+        meta, replayed, _ = run(cpu, *flags)
+        require(meta["traced"] == 0 and replayed == grown, "repeated refinement of a saved row")
+
+
 def checkpoint(cpu):
     with tempfile.TemporaryDirectory() as work:
         d=Path(work)
@@ -528,6 +554,7 @@ def main():
     transition(*sys.argv[1:])
     meshes(*sys.argv[1:])
     checkpoint(cpu)
+    minimum_plan(cpu)
     restore_weak(*sys.argv[1:])
     series(*sys.argv[1:])
     lattice(*sys.argv[1:])

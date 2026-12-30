@@ -12,7 +12,7 @@ from compare_mbs import angular_error, coefficient_error
 from read_femt import Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-from verify_scice import pool, T7
+from verify_scice import floors, pool, T7
 
 
 def generate(binary, root, name, symmetry):
@@ -90,14 +90,34 @@ def check_groups():
     np.testing.assert_allclose(a[0], 15.25*base)
     np.testing.assert_allclose(d[0, :2], 100.*3.5/15.25)
     np.testing.assert_allclose(d[0, 2], 100.*T7*np.sqrt((6.+24.)/8)/2/15.25)
-    assert d[0, 3] < 1.e-12
+    assert d[0, 3] < 1.e-12 and d[0, -1] < 1.e-12
     b, e = pool(second, first)
     np.testing.assert_allclose(a, b)
     np.testing.assert_allclose(d, e)
+
+
+def check_floors(root):
+    header = "theta_deg,N_level0,N_level1,N_level2,N_level3,phi_points\n"
+    src = root / "1000_bulk_plan.csv"
+    src.write_text(header + "0,2048,1024,512,128,64\n1,1024,128,128,128,64\n")
+    flags = np.asarray([True, False])
+    floors(root, root / "extra", 1000, False, [0, 1], flags, 4096)
+    plan = root / "extra/1000_bulk_min.csv"
+    data = np.loadtxt(plan, delimiter=",", skiprows=1)
+    np.testing.assert_array_equal(data, [[0, 4096, 4096, 2048, 512, 64], [1, 1024, 128, 128, 128, 64]])
+    for row in ("1,1024,128,256,128,64", "1,1024,400,128,128,64", "1,1024,128,128,128,1"):
+        src.write_text(header + "0,2048,1024,512,128,64\n" + row + "\n")
+        try:
+            floors(root, root / "extra", 1000, False, [0, 1], flags, 4096)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid refinement plan accepted")
 
 
 if __name__ == "__main__":
     check_groups()
     with tempfile.TemporaryDirectory() as work:
         check(sys.argv[1], Path(work))
+        check_floors(Path(work))
     print("Matrix reader and comparison checks passed")
