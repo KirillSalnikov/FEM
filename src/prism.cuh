@@ -8,7 +8,7 @@ struct PrismStats {
     Progress footprint, visible;
 };
 // A convex imported mesh and a solid hexagon have the same topology
-// of branches. The known prism topology needs only seven candidate faces.
+// of branches. The known prism topology visits at most four candidate faces at each reflection.
 struct StartMesh {
     const Shape* model;
     const Light* lights;
@@ -97,16 +97,30 @@ template <bool imported> struct WalkPrism {
                                         area * power * model->n * fabs(dot(ray.d, f.n)) < minFlux)))
             return;
         Wave next{ray.d, w.delay + ray.optical, A};
-        Bounds bound = Bounds::of(f, m);
+        Bounds bound{};
+        if constexpr (imported) bound = Bounds::of(f, m);
         int cap = next.d.z > 0. ? 0 : 12;
-        for (int k = 0; k < (imported ? count : 7); ++k) {
-            // Try the opposite wall first, then its neighbours. All six
-            // are still tested whenever an aperture is split.
-            int delta = (k & 1) ? -(k + 1) / 2 : k / 2;
-            int face = imported ? k : (k < 6 ? 6 + (from + 3 + delta) % 6 : cap);
+        // A pair of opposing side normals can contain at most one
+        // outgoing face. The near-tangent exclusion in intersects is
+        // much larger than roundoff when constructing the six normals.
+        for (int k = 0; k < (imported ? count : 4); ++k) {
+            int face = k;
+            if constexpr (!imported) {
+                if (k == 3)
+                    face = cap;
+                else {
+                    // Test the diametrically opposite wall and its two neighbours first.
+                    int q = (from + 3 + (k == 0 ? 0 : (k == 1 ? -1 : 1))) % 6;
+                    if (dot(model->f[6 + q].n, next.d) < 0.) q = q >= 3 ? q - 3 : q + 3;
+                    face = 6 + q;
+                }
+            }
             if (face == from) continue;
             const auto& g = imported ? model->panels[face] : model->f[face];
-            if (!intersects(g, next.d, true, bound)) continue;
+            if constexpr (imported) {
+                if (!intersects(g, next.d, true, bound)) continue;
+            } else if (dot(g.n, next.d) <= 1.e-12)
+                continue;
             Mask target;
             bool complete = false;
             if constexpr (imported) {

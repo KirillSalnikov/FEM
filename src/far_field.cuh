@@ -218,6 +218,18 @@ struct FarField {
             tiles.set(jobs.data());
         }
     }
+#ifdef __CUDACC__
+    void preparePacked(double kH) {
+        if (packedK != kH) {
+            pack.resize(src.size);
+            if (apertures)
+                d.run(src.size, Pack<true>{shape, rows, src.p, pack.p, kH});
+            else
+                d.run(src.size, Pack<false>{shape, rows, src.p, pack.p, kH});
+            packedK = kH;
+        }
+    }
+#endif
     void launch(int width, double kH, bool mixed) {
         const int stride = (width + 31) / 32 * 32;
         if (tiles.size > INT_MAX / stride)
@@ -225,14 +237,7 @@ struct FarField {
 #ifdef __CUDACC__
         if (clearResult) result.clear();
         if (mixed) {
-            if (packedK != kH) {
-                pack.resize(src.size);
-                if (apertures)
-                    d.run(src.size, Pack<true>{shape, rows, src.p, pack.p, kH});
-                else
-                    d.run(src.size, Pack<false>{shape, rows, src.p, pack.p, kH});
-                packedK = kH;
-            }
+            preparePacked(kH);
             if (apertures)
                 d.run(tiles.size * stride, Mixed<true>{pack.p, tiles.p, det.p, result.p, width, stride});
             else

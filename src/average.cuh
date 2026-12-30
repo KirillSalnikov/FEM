@@ -96,6 +96,31 @@ template <bool mirror> __device__ __forceinline__ Mueller stokes32(Jones value, 
     }
     return m;
 }
+// The block size is 128. All lanes of a warp own the same incident
+// direction and polar angle, including in the last partial block.
+template <bool mirror>
+__device__ __forceinline__ void finishWarp(double* v, int lane, const Rotation& rot, const View& r,
+                                           Mueller* mu, int nout, int samples, double scale) {
+    constexpr int col[16] = {0, 1, 4, 5, 10, 11, 14, 15, 2, 3, 6, 7, 8, 9, 12, 13};
+    constexpr int terms = mirror ? 8 : 16;
+#pragma unroll
+    for (int di = 16; di; di /= 2) {
+#pragma unroll
+        for (int h = 0; h < terms; h++) v[h] += __shfl_down_sync(0xffffffffu, v[h], di);
+    }
+    if (lane == 0) {
+        auto dst = mu[rot.replica * nout + r.index].m;
+        double w = scale * rot.weight;
+        if (r.cv.gain > 0.) {
+            // Add the exact integral once, without the proposal weights.
+            Mueller plus{};
+            r.cv.correct(plus, r.cv.mean * double(samples) / rot.weight);
+            for (int h = 0; h < terms; h++) v[h] += plus.m[col[h]];
+        }
+#pragma unroll
+        for (int h = 0; h < terms; ++h) atomicAdd(dst + col[h], v[h] * w);
+    }
+}
 template <bool mirror> struct ReduceMueller {
     bool mixed;
     const Jones* j;
@@ -124,25 +149,57 @@ template <bool mirror> struct ReduceMueller {
 #pragma unroll
             for (int h = 0; h < terms; ++h) v[h] += m.m[col[h]] * (wt ? wt[k] : 1.);
         }
-#pragma unroll
-        for (int di = 16; di; di /= 2) {
-#pragma unroll
-            for (int h = 0; h < terms; h++) v[h] += __shfl_down_sync(0xffffffffu, v[h], di);
-        }
-        if (lane == 0) {
-            auto dst = mu[rotations[a].replica * nout + r.index].m;
-            double w = scale * rotations[a].weight;
-            if (r.cv.gain > 0.) {
-                // Add the exact integral once, without the proposal weights.
-                Mueller plus{};
-                r.cv.correct(plus, r.cv.mean * double(nphi) / rotations[a].weight);
-                for (int h = 0; h < terms; h++) v[h] += plus.m[col[h]];
-            }
-#pragma unroll
-            for (int h = 0; h < terms; ++h) atomicAdd(dst + col[h], v[h] * w);
-        }
+        finishWarp<mirror>(v, lane, rotations[a], r, mu, nout, nphi, scale);
 #else
         (void)idx;
+#endif
+    }
+};
+
+// One lane computes and immediately consumes one scattered field. This
+// path never allocates per-detector buffers for directions or Jones data.
+// As in FarField, sum at most 64 patches per FP32 partial field and
+// combine those partial fields in FP64 before forming the intensity.
+template <bool mirror, bool angular> struct ApertureAverage {
+    const Packed* pack;
+    const int* offsets;
+    const View* views;
+    const Rotation* rot;
+    const Light* lights;
+    const double2* phi;
+    const AzimuthProposal::Distribution* proposals;
+    Mueller* out;
+    int nphi, nt, nout;
+    double scale;
+    EHD void operator()(int i) const {
+#ifdef __CUDA_ARCH__
+        int p = i % nphi, idx = i / nphi, pose = idx / nt;
+        const auto& l = lights[pose];
+        const auto& a = rot[pose];
+        const auto& g = views[idx % nt];
+        double c = phi[p].x * a.c - phi[p].y * a.s;
+        double s = phi[p].y * a.c + phi[p].x * a.s;
+        double weight = 1.;
+        if constexpr (angular) {
+            const auto& u = proposals[idx];
+            weight = u.draw(u.offset + double(p) / nphi, c, s, true);
+        }
+        Vec x = l.axes.p * c + l.axes.s * s, y = l.axes.s * c - l.axes.p * s;
+        Detector d{l.d * g.ct + x * g.st, {x * g.ct - l.d * g.st, y}, c, s};
+        int end = offsets[pose + 1];
+        Jones j{};
+        for (int t = offsets[pose]; t < end; t += 64) j = j + integrate32<true>(pack, t, min(t + 64, end), d);
+        auto m = stokes32<mirror>(j, c, s);
+        if (g.cv.gain > 0.) g.cv.correct(m, -g.cv.spike(l.d, d.d));
+        constexpr int col[16] = {0, 1, 4, 5, 10, 11, 14, 15, 2, 3, 6, 7, 8, 9, 12, 13};
+        constexpr int terms = mirror ? 8 : 16;
+
+        double v[terms];
+#pragma unroll
+        for (int h = 0; h < terms; ++h) v[h] = m.m[col[h]] * weight;
+        finishWarp<mirror>(v, i & 31, a, g, out, nout, 32, scale);
+#else
+        (void)i;
 #endif
     }
 };
@@ -162,6 +219,43 @@ struct DeviceAverage {
         poses.set(rot.data());
         Buffer<View> angles(d, views.size());
         angles.set(views.data());
+
+        // The fused path needs complete warps and short aperture lists.
+        // For long lists the tiled kernel provides more parallelism.
+        int maxPatches = 0;
+        for (int u = 0; u < count; ++u) maxPatches = std::max(maxPatches, far.begin[u + 1] - far.begin[u]);
+        const int bulk = (1 << 24) / count / nphi;
+        if (mixed && far.apertures && (nphi & 31) == 0 && nphi <= 512 && maxPatches <= 256 && bulk > 0) {
+            far.preparePacked(kH);
+            Buffer<int> offsets(d, count + 1);
+            offsets.set(far.begin.data());
+            const int span = std::min(int(views.size()), bulk);
+            Buffer<AzimuthProposal::Distribution> guide(d, prop.kH ? span * count : 0);
+            const double scale = kH * kH / (4. * pi) * units;
+            for (int first = 0; first < (int)views.size(); first += span) {
+                int nt = std::min(span, int(views.size()) - first);
+                const View* vs = angles.p + first;
+                if (prop.kH) d.run(nt * count, BuildDistribution{vs, poses.p, sun, nt, prop, guide.p});
+                auto submit = [&](auto m, auto a) {
+                    d.run(count * nt * nphi, ApertureAverage<decltype(m)::value, decltype(a)::value>{
+                                                 far.pack.p, offsets.p, vs, poses.p, sun, azimuth.p, guide.p,
+                                                 out, nphi, nt, nout, scale * scale / nphi});
+                };
+                if (mirror) {
+                    if (prop.kH)
+                        submit(std::true_type{}, std::true_type{});
+                    else
+                        submit(std::true_type{}, std::false_type{});
+                } else {
+                    if (prop.kH)
+                        submit(std::false_type{}, std::true_type{});
+                    else
+                        submit(std::false_type{}, std::false_type{});
+                }
+            }
+            d.sync();
+            return;
+        }
         // Bound both the scratch space and the number of tile jobs.
         const int maxwidth = std::min((1 << 20) / count, (INT_MAX / far.tiles.size / 32) * 32);
         if (!maxwidth) throw std::runtime_error("too many detector tiles, reduce --batch");

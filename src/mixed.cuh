@@ -54,6 +54,14 @@ template <bool projected> struct Pack {
             p.k[1] = pair4(a.kp.y, a.ks.y, w.jac);
             p.k[2] = pair4(a.kp.z, a.ks.z, w.jac);
         }
+        // Store triangle edges from the first vertex. A negative count denotes this basis.
+        if (m.n == 3) {
+            Vec a = u * (m.v[1].x - m.v[0].x) + v * (m.v[1].y - m.v[0].y);
+            Vec b = u * (m.v[2].x - m.v[0].x) + v * (m.v[2].y - m.v[0].y);
+            p.u = vec4(a * kH, -1.);
+            p.v = vec4(b * kH, 0.);
+            return;
+        }
         // The Fourier transform of a parallelogram is separable in its
         // edge coordinates. Test the actual vertices in double, never a
         // bounding rectangle. A zero vertex count denotes the sinc pair.
@@ -96,6 +104,23 @@ __device__ __forceinline__ float2 aperture32(const Packed& p, float3 s) {
         float z = fabsf(V) < 1.e-3f ? 1.f - V * V / 6.f : __fdividef(__sinf(V), V);
         float k = r * z * p.d.w;
         return {k * ph.x, k * ph.y};
+    }
+    if (p.u.w < 0.f) {
+        // Second divided difference of exp on the three vertex phases.
+        // Choose a denominator that is at least half the phase span.
+        float2 a = feature(U), b = feature(V);
+        auto u = tangent({1, 0}, a, U);
+        bool flip = fabsf(U - V) < fabsf(V);
+        auto v = tangent(flip ? a : make_float2(1.f, 0.f), b, flip ? V - U : V);
+        float h = flip ? -V : U - V;
+        if (fabsf(h) < .02f) {
+            float t = (U + V) * (1.f / 3.f);
+            float k = p.d.w * (1.f - (U * U - U * V + V * V) * (1.f / 36.f));
+            float r = k * (1.f - .5f * t * t), i = k * t * (1.f - t * t / 6.f);
+            return {r * ph.x - i * ph.y, r * ph.y + i * ph.x};
+        }
+        float q = __fdividef(2.f * p.d.w, h), r = (u.x - v.x) * q, z = (u.y - v.y) * q;
+        return {r * ph.x - z * ph.y, r * ph.y + z * ph.x};
     }
     float q2 = U * U + V * V;
     float2 a = {0, 0}, b = {1, 0};
@@ -143,6 +168,30 @@ __device__ __forceinline__ float4 accumulate(float4 sum, float4 a, float2 b) {
 __device__ __forceinline__ float3 f32(Vec a) {
     return make_float3(a.x, a.y, a.z);
 }
+template <bool projected>
+__device__ __forceinline__ Jones integrate32(const Packed* in, int lo, int hi, const Detector& d) {
+    float3 u = f32(d.d), a = f32(d.axes.p), b = f32(d.axes.s), c = {-b.x, -b.y, -b.z};
+    float4 x = {}, y = {};
+    for (int h = lo; h < hi; ++h) {
+        const auto& w = in[h];
+        auto iq = aperture32(w, u);
+        if constexpr (projected) {
+            // The projected current map has the form [p,-q; q,p]
+            // for both input polarizations, including the shadow.
+            float p = product(w.j[1], a) - product(w.j[0], b);
+            float q = product(w.j[0], a) + product(w.j[1], b);
+            float4 r = axpy(w.k[0], p, axpy(w.k[1], -q, {}));
+            float4 t = axpy(w.k[0], q, axpy(w.k[1], p, {}));
+            x = accumulate(x, r, iq);
+            y = accumulate(y, t, iq);
+        } else {
+            x = accumulate(x, proj(w, a, c), iq);
+            y = accumulate(y, proj(w, b, a), iq);
+        }
+    }
+
+    return {{x.x, x.y}, {x.z, x.w}, {y.x, y.y}, {y.z, y.w}};
+}
 template <bool projected> struct Mixed {
     const Packed* in;
     const Tile* tiles;
@@ -156,38 +205,20 @@ template <bool projected> struct Mixed {
         Tile tile = tiles[i / stride];
         int j = tile.pose * width + p;
         const auto& d = detectors[j];
-        float3 u = f32(d.d), a = f32(d.axes.p), b = f32(d.axes.s), c = {-b.x, -b.y, -b.z};
-        float4 x = {}, y = {};
-        for (int h = tile.first; h < tile.end; ++h) {
-            const auto& w = in[h];
-            auto iq = aperture32(w, u);
-            if constexpr (projected) {
-                // The projected current map has the form [p,-q; q,p]
-                // for both input polarizations, including the shadow.
-                float p = product(w.j[1], a) - product(w.j[0], b);
-                float q = product(w.j[0], a) + product(w.j[1], b);
-                float4 r = axpy(w.k[0], p, axpy(w.k[1], -q, {}));
-                float4 t = axpy(w.k[0], q, axpy(w.k[1], p, {}));
-                x = accumulate(x, r, iq);
-                y = accumulate(y, t, iq);
-            } else {
-                x = accumulate(x, proj(w, a, c), iq);
-                y = accumulate(y, proj(w, b, a), iq);
-            }
-        }
+        Jones sum = integrate32<projected>(in, tile.first, tile.end, d);
         Jones& out = result[j];
         if (tile.single) {
-            out = {{x.x, x.y}, {x.z, x.w}, {y.x, y.y}, {y.z, y.w}};
+            out = sum;
             return;
         }
-        atomicAdd(&out.a.r, double(x.x));
-        atomicAdd(&out.a.i, double(x.y));
-        atomicAdd(&out.b.r, double(x.z));
-        atomicAdd(&out.b.i, double(x.w));
-        atomicAdd(&out.c.r, double(y.x));
-        atomicAdd(&out.c.i, double(y.y));
-        atomicAdd(&out.d.r, double(y.z));
-        atomicAdd(&out.d.i, double(y.w));
+        atomicAdd(&out.a.r, sum.a.r);
+        atomicAdd(&out.a.i, sum.a.i);
+        atomicAdd(&out.b.r, sum.b.r);
+        atomicAdd(&out.b.i, sum.b.i);
+        atomicAdd(&out.c.r, sum.c.r);
+        atomicAdd(&out.c.i, sum.c.i);
+        atomicAdd(&out.d.r, sum.d.r);
+        atomicAdd(&out.d.i, sum.d.i);
 #else
         (void)i;
 #endif

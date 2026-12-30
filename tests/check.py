@@ -117,7 +117,20 @@ def lattice(cpu, gpu=None):
         require(meta["mirror_control"] and meta["lattice"] == "extended", "missing high-order rule")
         if gpu:
             _, b, _ = run(gpu, *ctrl, "--batch", 13)
-            require(compare(expected,b)<2.e-8, "prism control variate CPU/CUDA")
+            require(compare(expected, b) < 2e-8, "prism control variate CPU/CUDA")
+            # Complete azimuth warps, incomplete incidence blocks. The last
+            # case computes all sixteen entries, including the chiral blocks.
+            for phi, shape in [(32, ["--scice-column", "--mirror-control"]),
+                               (128, ["--scice-column", "--sampling", "uniform", "--mirror-control"]),
+                               (64, ["--obj", "examples/tetra.obj", "--symmetry", "none"])]:
+                plan = root / "warp.csv"
+                data = "\n".join(f"{angle},8,4,4,{phi}" for angle in [0, 17, 86, 122, 180])
+                plan.write_text("theta_deg,N_level0,N_level1,N_level2,phi_points\n" + data + "\n")
+                flags = ["--orientation-plan", plan, "--fast", "--ka", 200, "--depth", 8,
+                         "--batch", 13, *shape]
+                _, ref, _ = run(cpu, *flags)
+                _, value, _ = run(gpu, *flags, "--precision", "mixed")
+                require(compare(ref, value) < .001, "mixed warp average disagrees with host")
         for model in ["surface", "projected"]:
             solid = ["--scice-column", "--ka", 10000, "--depth", 10, "--beta", 36.5,
                      "--gamma", 7.3, "--theta-points", 37, "--diffraction", model, "--jones"]
