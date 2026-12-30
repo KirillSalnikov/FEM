@@ -189,7 +189,11 @@ class Integrator {
             std::vector<int> active;
             for (size_t j = 0; j < rows.size(); ++j) {
                 int n = rows[j].count(id);
-                if (n >= target[j].at(id)) continue;
+                const Counts& t = target[j];
+                // Some external plans use N2>N1. The middle level
+                // supplies both Q1(N1) and the paired term Q1(N2).
+                int goal = (id == 1) ? std::max(t.middle, t.fine) : t.at(id);
+                if (n >= goal) continue;
                 if (n < first) {
                     first = n;
                     active.clear();
@@ -197,7 +201,8 @@ class Integrator {
                 }
                 if (n == first) {
                     active.push_back(int(j));
-                    smallest = std::min(smallest, c.restore ? target[j].restored : target[j].fine);
+                    smallest = std::min(smallest, c.restore ? t.restored : t.fine);
+                    if (c.three) smallest = std::min(smallest, t.middle);
                 }
             }
             if (active.empty()) break;
@@ -365,7 +370,7 @@ class Integrator {
         : c(cfg), d(dev), model(s), stats(t), times(tm), kH(c.sizes[0] / shape.req),
           units(c.dimensionless ? 1. : c.lambda / (2 * pi)),
           lattice(c.seed, 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus, c.mbsLattice,
-                  c.extendedLattice, c.domain),
+                  c.extendedLattice, c.domain, c.owen),
           azimuth{c.prismFocus ? kH : 0., c.diameter, c.n}, rows(c.theta.size()), data(d),
           levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(4096, 32 * batch), c.coarseFlux,
                   c.coarseAperture},
@@ -426,7 +431,7 @@ class Integrator {
             worst = 0.;
             for (size_t j = 0; j < rows.size(); ++j) {
                 const auto& row = rows[j];
-                err[j] = estimate(row.result());
+                err[j] = estimate(row.result(c.adaptive ? 0 : target[j].middle));
                 output[j] = err[j].mean;
                 worst = std::max(worst, err[j].error());
                 for (int i = 0; i < (c.restore ? 4 : 3); ++i) maxima[i] = std::max(maxima[i], row.count(i));
@@ -460,10 +465,11 @@ class Integrator {
         }
         for (size_t j = 0; j < rows.size(); ++j) {
             const auto& row = rows[j];
-            auto values = row.result();
+            int middle = c.adaptive ? row.count(1) : c.counts[j].middle;
+            auto values = row.result(middle);
             auto e = estimate(values);
             plan << c.theta[j] << ',' << row.count(0) << ',';
-            if (c.three) plan << row.count(1) << ',';
+            if (c.three) plan << middle << ',';
             plan << row.count(2) << ',';
             if (c.restore) plan << row.count(3) << ',';
             plan << c.azimuths << '\n';
@@ -495,7 +501,8 @@ class Integrator {
         else
             out << "null";
         out << ",\"lattice\":\""
-            << (c.mbsLattice        ? "mbs"
+            << (c.owen              ? "owen"
+                : c.mbsLattice      ? "mbs"
                 : c.extendedLattice ? "extended"
                                     : "balanced")
             << "\",\"allocation\":\"" << (c.individual ? "individual" : "shared")

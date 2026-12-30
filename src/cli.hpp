@@ -56,7 +56,7 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --rtol R                 pointwise statistical target (0.01 means 1 percent)
   --max-orientations N     limit per shift, power of two (131072)
   --orientation-plan CSV   fixed counts per angle, e.g. a previous _plan.csv
-  --lattice balanced|extended|mbs   rank-1 rule (default balanced)
+  --lattice balanced|extended|mbs|owen   rank-1 or Owen-Sobol (default balanced)
   --allocation shared|individual    grow all active rows together or separately (shared)
   --mirror-control          specular control on prism walls or exposed mesh faces
   --restore-weak            add a paired level without flux and aperture screens
@@ -142,7 +142,7 @@ struct Config {
     bool useSymmetry = true;
     bool restore = false;
     bool three = false, mbsLattice = false, prismFocus = false;
-    bool extendedLattice = false, individual = false, mirrorControl = false;
+    bool owen = false, extendedLattice = false, individual = false, mirrorControl = false;
     int midDepth = -1;
     double midFlux = 1.e-5, midAperture = 2.e-5;
     std::vector<Counts> counts;
@@ -175,10 +175,9 @@ struct Config {
                 throw std::invalid_argument(
                     "expected at most 8192 strictly increasing theta angles in [0,180]");
             if (!powerOfTwo(n) || !powerOfTwo(m) || m > n || !powerOfTwo(k) ||
-                (four && (!powerOfTwo(raw) || raw > m)) ||
-                (three && (!powerOfTwo(mid) || mid > n || mid < m)) || (!theta.empty() && azimuths != k))
-                throw std::invalid_argument(
-                    "expected decreasing or equal dyadic counts and constant dyadic phi");
+                (four && (!powerOfTwo(raw) || raw > m)) || (three && (!powerOfTwo(mid) || mid > n)) ||
+                (!theta.empty() && azimuths != k))
+                throw std::invalid_argument("expected dyadic N1,N2 <= N0, N3 <= N2 and constant dyadic phi");
             theta.push_back(x);
             counts.push_back({n, m, mid, raw});
             azimuths = k;
@@ -379,8 +378,9 @@ struct Config {
             } else if (k == "--lattice") {
                 mlSetting = true;
                 auto rule = next();
-                if (rule != "balanced" && rule != "extended" && rule != "mbs")
-                    throw std::invalid_argument("expected balanced, extended or mbs lattice");
+                if (rule != "balanced" && rule != "extended" && rule != "mbs" && rule != "owen")
+                    throw std::invalid_argument("expected balanced, extended, mbs or owen lattice");
+                owen = rule == "owen";
                 mbsLattice = rule == "mbs";
                 extendedLattice = rule == "extended";
             } else if (k == "--allocation") {

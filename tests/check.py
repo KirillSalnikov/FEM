@@ -92,6 +92,28 @@ def lattice(cpu, gpu=None):
             for precision, tol in [("double", 2e-8), ("mixed", .0003)]:
                 _, b, _ = run(gpu, *opts, "--fast", "--precision", precision, "--batch", 11)
                 require(compare(a, b) < tol, "lattice CPU/CUDA " + precision)
+        # MBS may spend more on the fine correction than on the
+        # middle one. The shared Q1 prefix must appear with two counts.
+        def budget(binary, n1, n2, batch):
+            plan = root / "input.csv"
+            plan.write_text("theta_deg,N_level0,N_level1,N_level2,phi_points\n"
+                            + "".join(f"{angle},8,{n1},{n2},4\n" for angle in [0, 65, 180]))
+            out = root / "external.csv"
+            proc = subprocess.run([binary, "--orientation-plan", str(plan), "--ka", "23",
+                                   "--depth", "8", "--fast", "--batch", str(batch),
+                                   "--lattice", "owen", "--sampling", "uniform", "--seed", "0",
+                                   "--output", str(out)], capture_output=True, text=True)
+            require(proc.returncode == 0, proc.stderr)
+            require(table(root / "external_plan.csv") == table(plan), "external plan changed")
+            return table(out)
+
+        value = budget(cpu, 2, 4, 5)
+        right = [row[:2] + [a + b - c for a, b, c in zip(row[2:], left[2:], common[2:])]
+                 for row, left, common in zip(budget(cpu, 4, 4, 3), budget(cpu, 2, 1, 7),
+                                              budget(cpu, 4, 1, 8))]
+        require(compare(value, right) < 1.e-10, "Q1 reused with the wrong weight")
+        if gpu:
+            require(compare(value, budget(gpu, 2, 4, 11)) < 2.e-8, "Owen replay on CUDA")
         solid = ["--scice-column", "--ka", 1000, "--depth", 12, "--mid-depth", 7,
                  "--orientation-plan", path, "--precision", "double", "--fast"]
         meta, a, _ = run(cpu, *solid, "--batch", 4)

@@ -1,5 +1,6 @@
 #pragma once
 #include "average.cuh"
+#include "owen.hpp"
 #include <array>
 #include <cstdint>
 #include <map>
@@ -97,15 +98,17 @@ class Lattice {
     // 65536 are identical. Its upper digits avoid a short fixed dual
     // vector (-792,-5,1) of the original rule for larger budgets.
     uint32_t g2, g3;
+    bool owen;
+    uint32_t seedOffset;
     Proposal x, y;
     Domain domain;
 
   public:
     Lattice(uint32_t seed, double s, int phi, bool hollow, bool mbs, bool extended = false,
-            Domain domain = {})
+            Domain domain = {}, bool sobol = false)
         : focused(hollow), g2(mbs ? 96202023u : (extended ? 18290377u : 5833u)),
-          g3(mbs ? 235359721u : (extended ? 44397829u : 29957u)), x{s, {.6475, .0199}, {.8056, .1422}},
-          y{3 * s, {.5326, .0535}, {.7438, .2525}}, domain(domain) {
+          g3(mbs ? 235359721u : (extended ? 44397829u : 29957u)), owen(sobol), seedOffset(seed),
+          x{s, {.6475, .0199}, {.8056, .1422}}, y{3 * s, {.5326, .0535}, {.7438, .2525}}, domain(domain) {
         for (int i = 0; i < shifts; ++i) {
             std::mt19937 rnd(initialShift[i] + seed);
             for (auto& q : offset[i]) q = rnd();
@@ -121,14 +124,23 @@ class Lattice {
         y.s = 10. / (kH * diameter);
     }
     void sample(Light& l, Rotation& a, unsigned i, int rep) const {
-        // Bit-reversed indices make every dyadic prefix a shifted lattice.
-        uint32_t j = 0;
-        for (uint32_t mask = 0x80000000u; i; i >>= 1, mask >>= 1)
-            if (i & 1u) j |= mask;
-        double u = uint32_t(offset[rep][0] + j) * 0x1p-32;
-        double v = uint32_t(offset[rep][1] + g2 * j) * 0x1p-32;
-        uint32_t w = offset[rep][2] + g3 * j;
-        if (bits) w = (w >> bits) | (w << (32 - bits));
+        double u, v;
+        uint32_t w;
+        if (owen) {
+            auto node = Owen::point(i, initialShift[rep] + seedOffset);
+            u = node[0] * 0x1p-32;
+            v = node[1] * 0x1p-32;
+            w = node[2];
+        } else {
+            // Bit-reversed indices make every dyadic prefix a shifted lattice.
+            uint32_t j = 0;
+            for (uint32_t mask = 0x80000000u; i; i >>= 1, mask >>= 1)
+                if (i & 1u) j |= mask;
+            u = uint32_t(offset[rep][0] + j) * 0x1p-32;
+            v = uint32_t(offset[rep][1] + g2 * j) * 0x1p-32;
+            w = offset[rep][2] + g3 * j;
+            if (bits) w = (w >> bits) | (w << (32 - bits));
+        }
         double weight = 1.;
         if (sideNormal) {
             double px = x.invert(u, .055, 0., 0.);
@@ -200,8 +212,8 @@ struct Record {
             for (int j = 0; j < 16; ++j) next[k].m[j] += m.m[j];
         }
     }
-    Replicas term(int level) const {
-        int n = count(level);
+    Replicas term(int level, int requested = 0) const {
+        int n = requested ? requested : count(level);
         const auto& positive = prefix[level].at(n);
         const Replicas* negative = nullptr;
         if (level) {
@@ -214,11 +226,11 @@ struct Record {
                 out[k].m[j] = (positive[k].m[j] - (negative ? (*negative)[k].m[j] : 0.)) / n;
         return out;
     }
-    Replicas result() const {
+    Replicas result(int middle = 0) const {
         auto out = term(0);
         for (int level = 1; level < 4; ++level)
             if (count(level)) {
-                auto correction = term(level);
+                auto correction = term(level, level == 1 ? middle : 0);
                 for (int k = 0; k < shifts; ++k)
                     for (int j = 0; j < 16; ++j) out[k].m[j] += correction[k].m[j];
             }

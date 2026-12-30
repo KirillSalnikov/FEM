@@ -38,6 +38,17 @@ static void checkInverse() {
 }
 
 int main() {
+    // MBS-fast Sobol3D, first and last points of several disjoint ranges.
+    for (auto ref :
+         std::array<std::array<uint32_t, 4>, 5>{{{0, 1426652301u, 70654589u, 1600792645u},
+                                                 {1, 874383804u, 3535678882u, 3187968921u},
+                                                 {257, 903946448u, 2574969569u, 123060606u},
+                                                 {65007, 4213884817u, 3643941960u, 351357860u},
+                                                 {4000201, 400202027u, 3995894405u, 1495924963u}}}) {
+        auto node = Owen::point(ref[0], 11);
+        require(node == Owen::Node{ref[1], ref[2], ref[3]}, "Owen-Sobol reference");
+    }
+
     checkInverse();
     // Check an integral with a known Haar mean in the reduced D6h cell.
     // Vary the proposal, the generator and the optical scale independently.
