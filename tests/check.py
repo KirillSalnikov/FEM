@@ -295,13 +295,28 @@ def transition(cpu, gpu=None):
             p = subprocess.run(cmd + [option], check=True, text=True, capture_output=True)
             return json.loads(p.stdout)
         dry = status("--dry-run")
+        require(dry["indexable"] and dry["minimum_buffer_bytes"] > dry["value_bytes"],
+                "incomplete T-matrix footprint estimate")
+        def preview(*opts):
+            proc = subprocess.run([cpu, "--tmatrix", "--dry-run", *opts],
+                                  check=True, text=True, capture_output=True)
+            return json.loads(proc.stdout)
+        large = preview("--ka", "10000", "--scice-column")
+        require(not large["indexable"] and large["value_bytes"] > 1e18, "unsafe large T-matrix")
+        mixed = preview("--ka", "10000", "--scice-column", "--precision", "mixed")
+        require(mixed["coefficient_bytes"] == 8 and
+                2 * mixed["value_bytes"] == large["value_bytes"], "preview CUDA from CPU")
+        nodal = preview("--ka", "40", "--scice-column", "--nodal-mean", "--mean-only")
+        require(not nodal["constructed"] and nodal["file_payload_bytes"] == 0,
+                "nodal diagnostic should not allocate T coefficients")
         require(not matrix.exists() and not path.exists(), "dry run produced files")
         status("--build-only")
         require(matrix.exists() and not path.exists(), "wrong build-only output")
         with matrix.open("rb") as f:
             h = json.loads(f.readline())
             require(h["format"] == "FEM-T1" and h["value_bytes"] == dry["value_bytes"] and
-                    f.tell() + 20*h["bands"] + 4*h["ids"] + h["value_bytes"] == matrix.stat().st_size,
+                    20*h["bands"] + 4*h["ids"] + h["value_bytes"] == dry["file_payload_bytes"] and
+                    f.tell() + dry["file_payload_bytes"] == matrix.stat().st_size,
                     "inconsistent transition matrix header")
         matrix.unlink()
         status("--mean-only")

@@ -45,7 +45,9 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     for (auto& w : ti.weight) w *= factor * 2. * pi / p.np;
     for (auto& w : to.weight) w *= pi / p.no;
     Buffer<Polar<T>> bi(d), bo(d);
-    if (construct) basis(bi, p.rin, ti.angle, ti.weight);
+    // Each illumination band reads consecutive degrees in its own order.
+    // Permute the input meridians once, outside the projection over rows.
+    if (construct) basis(bi, p.rin, ti.angle, ti.weight, layout.columns.data());
     basis(bo, p.rout, to.angle, to.weight);
     int freq = std::max(construct ? p.rin : 0, direct ? p.rout : 0);
     std::vector<Complex<T>> phase(cells(int64_t(2 * freq + 1) * p.ph));
@@ -124,8 +126,8 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
                      IncidentFourier<T>{waves.p, m.keys.p, m.bands.p, phi.p, partial.p, nr, p.ph, freq,
                                         p.vertical});
             dispatch(d, cells(int64_t(tiles.size) * 32),
-                     IncidentPolar<T>{partial.p, bi.p + base * cols, m.bands.p, m.ids.p, tiles.p, m.value.p,
-                                      nr, cols, base != 0});
+                     IncidentPolar<T>{partial.p, bi.p + base * cols, m.bands.p, tiles.p, m.value.p, nr, cols,
+                                      base != 0});
             d.sync();
             times.projectIn += ms(start);
         }

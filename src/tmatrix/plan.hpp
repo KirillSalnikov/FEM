@@ -13,7 +13,7 @@ struct Plan {
     int rin, rout, nt, np, no, rot;
     bool horizontal, vertical;
     int ni, ph, polar, span;
-    double count;
+    double count, bandCount, tileCount;
     explicit Plan(const Config& c, double req) {
         rot = c.useSymmetry ? (c.mesh.present() ? c.mesh.order : 6) : 1;
         vertical = c.useSymmetry && (!c.mesh.present() || c.mesh.vertical);
@@ -46,12 +46,24 @@ struct Plan {
         ph = np / cell;
         polar = horizontal ? (rin + rout + 2) / 2 : rin + rout + 1;
         span = (rin + rout) / rot;
-        std::vector<double> cols(rot);
-        for (int m = -rin; m <= rin; m++)
-            cols[residue(m, rot)] += (rin - std::max(1, abs(m)) + 1) * (horizontal ? 1 : 2);
-        count = 0.;
-        for (int m = vertical ? 0 : -rout; m <= rout; m++)
-            count += cols[residue(m, rot)] * 2. * (rout - std::max(1, abs(m)) + 1);
+        // Count values, bands and projection tiles without constructing
+        // a single mode. Use floating point for dry runs beyond int64.
+        std::vector<double> cols(rot), bands(rot), tiles(rot);
+        for (int m = -rin; m <= rin; m++) {
+            int g = residue(m, rot);
+            int n = (rin - std::max(1, abs(m)) + 1) * (horizontal ? 1 : 2);
+            cols[g] += n;
+            bands[g] += 1;
+            tiles[g] += (n + 31) / 32;
+        }
+        count = bandCount = tileCount = 0.;
+        for (int m = vertical ? 0 : -rout; m <= rout; m++) {
+            int g = residue(m, rot);
+            double rows = 2. * (rout - std::max(1, abs(m)) + 1);
+            count += cols[g] * rows;
+            bandCount += bands[g] * rows;
+            tileCount += tiles[g] * rows;
+        }
     }
     void report(std::ostream& out) const {
         out << "\"lin\":" << rin << ",\"lout\":" << rout << ",\"nt\":" << nt << ",\"nphi\":" << np
@@ -60,10 +72,14 @@ struct Plan {
             << ",\"detectors\":" << 2LL * no * no << ",\"stored_coefficients\":" << count
             << ",\"mean_polar\":" << polar << ",\"mean_bands\":" << (vertical ? span + 1 : 2 * span + 1);
     }
+    bool indexable(bool construct) const {
+        return rout <= 512 && int64_t(ni) * ph <= INT_MAX / 2 && 2LL * no * no <= INT_MAX / 4 &&
+               int64_t(size(rout)) * no <= INT_MAX && int64_t(size(rout)) * ph <= INT_MAX &&
+               (!construct || (rin <= 2048 && count <= INT_MAX && tileCount * 32 <= INT_MAX &&
+                               int64_t(size(rin)) * ni <= INT_MAX));
+    }
     void check(bool construct) const {
-        if (rout > 512 || (construct && (rin > 2048 || count > INT_MAX)) || int64_t(ni) * ph > INT_MAX / 2 ||
-            2LL * no * no > INT_MAX / 4 || (construct && int64_t(size(rin)) * nt > INT_MAX) ||
-            int64_t(size(rout)) * no > INT_MAX)
+        if (!indexable(construct))
             throw std::invalid_argument(
                 "T-matrix exceeds the in-memory indexing range, use --dry-run or --fullauto");
     }
@@ -88,6 +104,10 @@ struct Layout {
     int count = 0;
     explicit Layout(const Plan& p, bool construct = true) {
         if (!construct) return;
+        bands.reserve(size_t(p.bandCount));
+        columns.reserve(size(p.rin));
+        rows.reserve(size(p.rout));
+        tiles.reserve(size_t(p.tileCount));
         auto all = modes(p.rin);
         const int groups = p.rot * (p.horizontal ? 2 : 1);
         std::vector<std::map<int, std::vector<int>>> index(groups);
@@ -114,7 +134,9 @@ struct Layout {
             }
             rows.push_back({first, int(bands.size()) - first});
         }
-        if (double(count) != p.count) throw std::logic_error("inconsistent block layout");
+        if (double(count) != p.count || double(tiles.size()) != p.tileCount ||
+            double(bands.size()) != p.bandCount || int(columns.size()) != size(p.rin))
+            throw std::logic_error("inconsistent block layout");
     }
 };
 } // namespace eik::tm

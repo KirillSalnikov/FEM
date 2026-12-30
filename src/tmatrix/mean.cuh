@@ -12,16 +12,14 @@ template <class T> struct Matrix {
     const Plan& plan;
     Layout layout;
     Buffer<ModeKey> keys;
-    Buffer<int> ids;
     Buffer<Band> bands;
     Buffer<Complex<T>> value;
     Matrix(Device& d, const Plan& p, bool construct = true)
         : device(d), plan(p), layout(p, construct),
-          keys(d, size(construct ? std::max(p.rin, p.rout) : p.rout)), ids(d, layout.columns.size()),
-          bands(d, layout.bands.size()), value(d, layout.count) {
+          keys(d, size(construct ? std::max(p.rin, p.rout) : p.rout)), bands(d, layout.bands.size()),
+          value(d, layout.count) {
         keys.set(modes(construct ? std::max(p.rin, p.rout) : p.rout).data());
         if (!construct) return;
-        ids.set(layout.columns.data());
         bands.set(layout.bands.data());
     }
 };
@@ -34,7 +32,6 @@ template <class T> struct Illumination {
     const ModeKey* key;
     const Row* rows;
     const Band* bands;
-    const int* ids;
     const Complex<T>* value;
     const Polar<T>* y;
     Polar<T>* dest;
@@ -53,14 +50,14 @@ template <class T> struct Illumination {
             // Each residue class is contiguous in the band table.
             if (offset >= 0 && offset % rot == 0 && offset / rot < row.n) {
                 Band b = bands[row.first + offset / rot];
-                for (int j = 0; j < b.n; ++j) {
-                    int id = ids[b.col + j];
-                    auto v = value[b.first + j];
-                    if (flip) {
-                        v = v * T(k.sign() * key[id].sign());
-                        id = key[id].reflected();
-                    }
-                    a = a + y[(q / nb) * cols + id].conj() * v;
+                // Reflection followed by the mode sign acts on every
+                // meridian as diag(-1,1), independently of degree, m and
+                // polarization. Use the same packed band for both signs.
+                int off = (q / nb) * cols + b.col;
+                for (int j = 0; j < b.n; ++j) a = a + y[off + j].conj() * value[b.first + j];
+                if (flip) {
+                    a.p = a.p * T(-k.sign());
+                    a.s = a.s * T(k.sign());
                 }
             }
         }
@@ -202,10 +199,10 @@ void average(const Matrix<T>& m, const Config& c, Timing& times, std::vector<Mue
     for (int base = 0; base < p.polar; base += slab) {
         int n = std::min(p.polar - base, slab), width = n * nb;
         std::vector<double> beta(rule.angle.begin() + base, rule.angle.begin() + base + n), w(n);
-        basis(inc, p.rin, beta);
+        basis(inc, p.rin, beta, {}, m.layout.columns.data());
         dispatch(d, rows * width,
-                 Illumination<T>{m.keys.p, index.p, m.bands.p, m.ids.p, m.value.p, inc.p, waves.p, width, nb,
-                                 p.rot, cols, p.vertical});
+                 Illumination<T>{m.keys.p, index.p, m.bands.p, m.value.p, inc.p, waves.p, width, nb, p.rot,
+                                 cols, p.vertical});
         for (int j = 0; j < n; ++j) w[j] = rule.weight[base + j] * (p.horizontal ? 4. : 2.) * units * units;
         sum.add(m.keys.p, waves.p, nb, beta, w, p.vertical);
     }

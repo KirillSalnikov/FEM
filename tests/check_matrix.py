@@ -47,6 +47,25 @@ def check(binary, root):
         assert abs(value["relative_frobenius_pct"] - 100*(scale-1)/scale) < 1e-5
     angles = angular_error(root / "compact.csv", root / "full.csv")
     assert angles["elements"] == 16 and angles["max_pct"] < 1e-5
+    diagram = root / "value.csv"
+    diagram.write_text("ka,theta_deg,M11,M12\n7,0,10,1\n7,180,4,-0.1\n")
+    ref = root / "reference.dat"
+    ref.write_text("ScAngle 2pi*dcos M11 M12\n0 0 10 1\n180 0 4 0\n")
+    errors = root / "compare" / "errors.csv"
+    result = angular_error(diagram, ref, 1., errors)
+    assert result["angles_passing"] == 1 and result["worst_element"] == "M12"
+    assert result["theta_at_max_by_element"]["M12"] == 180. and result["max_pct"] == 2.5
+    assert np.allclose(np.loadtxt(errors, delimiter=",", skiprows=1)[1], [180, 0, 2.5, 0, .025])
+    assert angular_error(diagram, ref, 2.5)["angles_passing"] == 2
+    for bad in ["ka,theta_deg,M11,M12\n8,0,10,1\n8,180,4,0\n",
+                "theta_deg,M11,M11\n0,10,1\n180,4,0\n"]:
+        ref.write_text(bad)
+        try:
+            angular_error(diagram, ref)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid reference accepted")
     truncated = root / "truncated.femt"
     truncated.write_bytes(path.read_bytes()[:-1])
     try:

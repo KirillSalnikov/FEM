@@ -523,10 +523,11 @@ struct Config {
         }
         if (precision != "auto" && precision != "mixed" && precision != "double")
             throw std::invalid_argument("expected auto, double or mixed precision");
-        if (cpu && precision == "mixed") throw std::invalid_argument("mixed precision requires CUDA");
+        if (cpu && precision == "mixed" && !tm.dry) throw std::invalid_argument("mixed precision requires CUDA");
         double kmax = *std::max_element(sizes.begin(), sizes.end()) / shape.req;
         double kmin = *std::min_element(sizes.begin(), sizes.end()) / shape.req;
-        mixed = !cpu &&
+        // Previewing the CUDA layout requires neither the toolkit nor a device.
+        mixed = (!cpu || (tm.dry && precision == "mixed")) &&
                 (precision == "mixed" ||
                  (precision == "auto" && sweep && (kmin >= 64. || (tm.enabled && kmin >= 16. && n >= 1.01)) &&
                   kmax * (mesh.present() ? sqrt(3.) : sqrt(1. + diameter * diameter)) <= 2048.));

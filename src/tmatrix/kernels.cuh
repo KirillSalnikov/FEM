@@ -35,7 +35,7 @@ template <class Job> inline void dispatch(Device& d, int n, Job job) {
 // input order should not allocate two additional full tables in host RAM.
 template <class T>
 inline void basis(Buffer<Polar<T>>& dest, int L, const std::vector<double>& theta,
-                  const std::vector<double>& weights = {}) {
+                  const std::vector<double>& weights = {}, const int* order = nullptr) {
     const int cols = size(L), n = int(theta.size());
     dest.resize(size_t(n) * cols);
     const int span = std::min(n, std::max(1, int((64u << 20) / sizeof(Polar<T>) / cols)));
@@ -50,7 +50,8 @@ inline void basis(Buffer<Polar<T>>& dest, int L, const std::vector<double>& thet
             for (int j = 0; j < count; ++j) {
                 meridian(theta[start + j], L, b.data());
                 double scale = weights.empty() ? 1. : weights[start + j];
-                for (int k = 0; k < cols; k++) output[j * cols + k] = Polar<T>::of(b[k] * scale);
+                for (int k = 0; k < cols; k++)
+                    output[j * cols + k] = Polar<T>::of(b[order ? order[k] : k] * scale);
             }
         }
 #ifdef __CUDACC__
@@ -205,7 +206,6 @@ template <class T> struct IncidentPolar {
     const Polar<T>* waves;
     const Polar<T>* y;
     const Band* bands;
-    const int* ids;
     const Tile* tiles;
     Complex<T>* dest;
     int mu, cols;
@@ -215,7 +215,7 @@ template <class T> struct IncidentPolar {
         const auto band = bands[tile.band];
         const int j = tile.offset + i % 32;
         if (j >= band.n) return;
-        int k = ids[band.col + j];
+        int k = band.col + j;
         Complex<T> v{};
         for (int r = 0; r < mu; ++r) v = v + waves[tile.band * mu + r].dot(y[r * cols + k]);
         int p = band.first + j;

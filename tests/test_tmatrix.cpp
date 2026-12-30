@@ -28,8 +28,8 @@ static Mueller quadrature(const Config& c, const t::Matrix<double>& matrix, doub
             std::vector<t::Pair> coeff(t::size(b));
             for (auto g : matrix.layout.bands)
                 for (int k = 0; k < g.n; k++)
-                    coeff[g.row] =
-                        coeff[g.row] + u[matrix.ids.p[g.col + k]].conj() * matrix.value.p[g.first + k].wide();
+                    coeff[g.row] = coeff[g.row] + u[matrix.layout.columns[g.col + k]].conj() *
+                                                      matrix.value.p[g.first + k].wide();
             for (int r = 0; r < nr; r++) {
                 double roll = (r + .31) * 2 * pi / nr;
                 auto out = Detector::make(light, theta, roll);
@@ -89,7 +89,23 @@ static void orthogonality() {
             check(fabs(a.r - double(i.id() == j.id())) < 1.e-12 && fabs(a.i) < 1.e-12, "harmonic norm");
         }
 }
+// On the prime meridian, a vertical reflection changes a component
+// sign but must not mix degrees or polarizations, including at a pole.
+static void reflection() {
+    constexpr int L = 32;
+    std::vector<t::Pair> b(t::size(L));
+    for (double beta : {0., 0.25, 1.23, pi / 2., pi}) {
+        t::meridian(beta, L, b.data());
+        for (auto k : t::modes(L)) {
+            auto direct = b[k.id()], ref = b[k.reflected()] * double(k.sign());
+            check(ref.p.r == -direct.p.r && ref.p.i == -direct.p.i && ref.s.r == direct.s.r &&
+                      ref.s.i == direct.s.i,
+                  "meridian reflection");
+        }
+    }
+}
 int main() {
+    reflection();
     orthogonality();
     mean();
 }

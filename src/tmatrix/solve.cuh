@@ -20,12 +20,35 @@ inline void describe(std::ostream& out, const Config& c, const Plan& plan) {
         out << ",\"shape\":\"" << (c.scice ? "scice-column" : "hexagonal-column") << "\",\"mu\":" << c.mu
             << ",\"D_over_H\":" << c.diameter;
 }
+// The file has one variable-length JSON line, a band directory, a column
+// permutation and the coefficients. Do not ignore the directory on SSD.
+inline double payloadBytes(const Config& c, const Plan& p) {
+    double columns = 2. * p.rin * (p.rin + 2.);
+    return sizeof(Band) * p.bandCount + sizeof(int) * columns + p.count * (c.mixed ? 8. : 16.);
+}
+
 inline int preview(const Config& c, double req) {
     Plan plan(c, req);
     std::cout << "{\"dry_run\":true,";
     describe(std::cout, c, plan);
     std::cout << ",\"constructed\":" << int(c.tm.construct()) << ",\"saved\":" << int(!c.tm.meanOnly);
-    std::cout << "}\n";
+    bool construct = c.tm.construct();
+    const double rows = 2. * plan.rout * (plan.rout + 2.);
+    const double cols = 2. * plan.rin * (plan.rin + 2.);
+    double matrix = construct ? payloadBytes(c, plan) : 0.;
+    const double resident = (construct ? matrix - sizeof(int) * cols : 0.) +
+                            sizeof(ModeKey) * (construct ? std::max(rows, cols) : rows);
+    double build = 0.;
+    if (c.n != 1.) {
+        const double pair = c.mixed ? sizeof(Polar<float>) : sizeof(Polar<double>);
+        // Include one polar slab. Device work queues, FFT workspace and
+        // variable-size paths can only increase the actual peak.
+        build = rows * pair * (plan.no + plan.ph) + 2. * plan.no * plan.no * sizeof(Detector);
+        if (construct) build += (cols * plan.ni + plan.bandCount) * pair + plan.tileCount * sizeof(Tile);
+    }
+    std::cout << ",\"indexable\":" << (plan.indexable(construct) ? "true" : "false")
+              << ",\"file_payload_bytes\":" << (c.tm.meanOnly ? 0. : matrix)
+              << ",\"minimum_buffer_bytes\":" << resident + build << "}\n";
     return 0;
 }
 inline std::filesystem::path destination(const Config& c) {
@@ -83,8 +106,8 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
         auto dir = c.output.parent_path();
         if (dir.empty()) dir = ".";
         fs::create_directories(dir);
-        if (fs::space(dir).available < p.count * sizeof(Complex<T>))
-            throw std::runtime_error("insufficient space for T coefficients, try --mean-only");
+        if (fs::space(dir).available < payloadBytes(c, p))
+            throw std::runtime_error("insufficient space for T-matrix payload, try --mean-only");
     }
     Timing t;
     Transport stats;
