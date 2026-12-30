@@ -297,6 +297,21 @@ def meshes(cpu, gpu=None):
         if gpu:
             _, device, _ = run(gpu, *cfg)
             require(compare(hull, device) < 1.e-7, "CUDA shadow hull")
+    # Reuse an identical orientation plan with the mesh control on CPU
+    # and GPU. Offset incidence batches avoid a warp-aligned special case.
+    with tempfile.TemporaryDirectory() as work:
+        rule = Path(work) / "orientation.csv"
+        rule.write_text("theta_deg,N_level0,N_level1,N_level2,phi_points\n"
+                        "0,8,4,4,32\n84,16,8,4,32\n135,8,4,4,32\n180,8,4,4,32\n")
+        for shape in ["tetra", "cube", "elbow"]:
+            flags = ["--particle-file", examples / "meshes" / (shape + ".particle"),
+                     "--ka", 80, "--depth", 8, "--orientation-plan", rule, "--fast",
+                     "--mirror-control", "--lattice", "extended", "--shadow", "convex-hull"]
+            m, ref, _ = run(cpu, *flags, "--batch", 7)
+            require(m["mirror_control"], "missing mesh mirror control")
+            if gpu:
+                _, value, _ = run(gpu, *flags, "--batch", 13, "--precision", "mixed")
+                require(compare(ref, value) < .001, "mesh control CPU/CUDA")
     # At normal incidence the only difference is the extra triangular
     # shadow between the two outer vertices of the notch.
     axis = ["--obj", elbow, "--ka", 40, "--depth", 3, "--beta", 0, "--gamma", 0,

@@ -17,6 +17,7 @@ inline std::string runIdentity(const Config& c) {
         for (auto& f : c.mesh.panels) {
             for (Vec v : {f.a, f.u, f.v}) s << ' ' << v.x << ' ' << v.y << ' ' << v.z;
             s << ' ' << f.tri;
+            if (c.mirrorControl) s << ' ' << f.hull << ' ' << f.subdivided;
         }
     }
     if (c.shadow == "convex-hull") s << "-h";

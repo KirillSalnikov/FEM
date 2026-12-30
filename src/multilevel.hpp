@@ -65,7 +65,9 @@ class Integrator {
     Lattice lattice;
     AzimuthProposal azimuth;
     bool usePrism() const { return c.wholeCaps && c.projected && !d.cpu; }
-    MirrorControl mirror(int i) const {
+    MirrorControl mirror(int i, std::vector<MirrorFacet>& facets) const {
+        if (c.mirrorControl && c.mesh.present())
+            return MirrorControl::mesh(kH, c.mesh.panels, c.n, c.theta[i], facets);
         return c.mirrorControl ? MirrorControl::prism(kH, c.diameter, c.n, c.theta[i]) : MirrorControl{};
     }
     std::vector<Record> rows;
@@ -80,7 +82,8 @@ class Integrator {
 #pragma omp parallel for schedule(dynamic)
         for (int j = 0; j < nt; ++j) {
             double theta = c.theta[ids[j]] * pi / 180.;
-            const MirrorControl cv = mirror(ids[j]);
+            std::vector<MirrorFacet> facets;
+            const MirrorControl cv = mirror(ids[j], facets);
             const double scale = kH * kH / (4. * pi) * units;
             const int count = (c.theta[ids[j]] == 0. || c.theta[ids[j]] == 180.) ? 1 : c.azimuths;
             for (size_t i = 0; i < sun.size(); ++i) {
@@ -111,10 +114,25 @@ class Integrator {
         Buffer<Mueller> sums(d, nt * shifts);
         sums.clear();
 #ifdef __CUDACC__
+        Buffer<MirrorFacet> buf(d);
+        std::vector<MirrorFacet> facets, active;
         std::vector<View> views;
         for (int j = 0; j < nt; ++j) {
             views.push_back(View::at(c.theta[ids[j]], j));
-            views.back().cv = mirror(ids[j]);
+            views.back().cv = mirror(ids[j], active);
+            if (facets.size() + active.size() > size_t(INT_MAX))
+                throw std::runtime_error("too many specular controls, reduce --theta-points");
+            facets.insert(facets.end(), active.begin(), active.end());
+        }
+        if (!facets.empty() && !d.cpu) {
+            buf.resize(int(facets.size()));
+            buf.set(facets.data());
+            size_t offset = 0;
+            for (auto& v : views)
+                if (v.cv.count) {
+                    v.cv.facets = buf.p + offset;
+                    offset += v.cv.count;
+                }
         }
 #endif
         // Replica is the fastest index, including at a batch boundary.

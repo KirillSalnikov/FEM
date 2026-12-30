@@ -46,7 +46,7 @@ struct UV {
 struct Face {
     Vec a, u, v, n, dualU, dualV;
     int tri;
-    bool hex = false, hull = false;
+    bool hex = false, hull = false, subdivided = false;
     double area;
     EHD double jacobian() const { return area * (hex ? 4. / 3. : 1. + tri); }
     EHD Vec point(double x, double y) const { return a + u * x + v * y; }

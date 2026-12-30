@@ -58,7 +58,7 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --orientation-plan CSV   fixed counts per angle, e.g. a previous _plan.csv
   --lattice balanced|extended|mbs   rank-1 rule (default balanced)
   --allocation shared|individual    grow all active rows together or separately (shared)
-  --mirror-control          analytic control variate for the six prism side walls
+  --mirror-control          specular control on prism walls or exposed mesh faces
   --restore-weak            add a paired level without flux and aperture screens
                             to --fast --fullauto (keeps --cutoff and depth)
   --sampling auto|uniform|hollow|prism   importance density (auto)
@@ -475,8 +475,7 @@ struct Config {
                 throw std::invalid_argument("the plan already specifies theta and phi counts");
             if (!powerOfTwo(maxSamples) || !(target > 0. && target < 1.))
                 throw std::invalid_argument("expected dyadic sample cap and 0 < rtol < 1");
-            if ((mesh.present() || !useSymmetry) &&
-                (mirrorControl || (sampling != "auto" && sampling != "uniform")))
+            if ((mesh.present() || !useSymmetry) && (sampling != "auto" && sampling != "uniform"))
                 throw std::invalid_argument(
                     "file geometries and --symmetry none require uniform orientation sampling");
             if (sampling != "auto" && sampling != "uniform" && sampling != "hollow" && sampling != "prism")
@@ -499,7 +498,7 @@ struct Config {
                 throw std::invalid_argument("invalid control thresholds for diffraction model");
             if (mirrorControl && (mu != 0. || !projected))
                 throw std::invalid_argument(
-                    "mirror control requires a solid prism with projected diffraction");
+                    "mirror control needs a solid prism or file geometry with projected diffraction");
             if (sampling == "prism" && mu != 0.)
                 throw std::invalid_argument("prism sampling requires a solid column");
             prismFocus = !mesh.present() && useSymmetry &&

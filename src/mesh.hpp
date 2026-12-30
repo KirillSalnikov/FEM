@@ -364,7 +364,14 @@ struct Mesh {
         m.detect();
         m.convex = m.components == 1;
         m.polygonCount = int(m.polygons.size());
-        for (const auto& p : m.polygons) m.splitFace(p);
+        for (const auto& p : m.polygons) {
+            size_t start = m.panels.size();
+            m.splitFace(p);
+            // The input polygon is symmetric as a whole. A diagonal
+            // chosen by ear clipping need not respect that symmetry.
+            if (m.panels.size() - start > 1)
+                for (size_t j = start; j < m.panels.size(); ++j) m.panels[j].subdivided = true;
+        }
         require(m.panels.size() <= size_t(INT_MAX / 8192), "too many panels for the orientation batch");
         if (hullShadow && !m.convex) m.makeScreen();
         m.vertices.clear();
