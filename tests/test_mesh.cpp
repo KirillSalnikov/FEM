@@ -41,19 +41,30 @@ static void direct(const Mesh& mesh) {
     std::cout << "illuminated points " << lit << " shadow points " << blocked << '\n';
 }
 // Exercise both device algorithms in host emulation even without CUDA.
-static double compare(const Mesh& mesh, int count = 48, int depth = 8) {
+static double compare(const Mesh& mesh, int count = 48, int depth = 8, bool compact = true) {
     Shape s(1.3116, 1., 0.);
     s.attach(mesh.panels.data(), int(mesh.panels.size()), mesh.req);
+    auto packed = mesh.packedNeighbors();
+    int fan = s.count;
+    if (compact && !packed.empty()) {
+        fan = mesh.transferFan();
+        s.pitch = fan + 2;
+        s.neighbors = packed.data();
+        Shape pilot = s;
+        pilot.attach(mesh.panels.data(), s.count, mesh.req);
+        check(!pilot.neighbors && !pilot.pitch, "reattaching panels must clear adjacency");
+        check(fan < s.count, "no reduction in fan");
+    }
     Device d(true);
     Buffer<Mode> a(d), b(d);
     Transport first, second;
     std::vector<Light> lights;
     for (int i = 0; i < count; i++) lights.emplace_back(acos(1. - 2. * (i + .37) / count), i * 2.438 + .13);
     int m = traceMesh(mesh, s.n, lights, depth, 1.e-7, a, first, true, 0., 0.);
-    int n =
-        mesh.convex
-            ? prism<true>(d, &s, lights.data(), int(lights.size()), depth, 1.e-7, b, second, 0., 0., s.count)
-            : occluded(d, &s, lights.data(), int(lights.size()), s.count, depth, 1.e-7, b, second, 0., 0.);
+    int n = mesh.convex ? prism<true>(d, &s, lights.data(), int(lights.size()), depth, 1.e-7, b, second, 0.,
+                                      0., s.count)
+                        : occluded(d, &s, lights.data(), int(lights.size()), s.count, depth, 1.e-7, b, second,
+                                   0., 0., fan);
     check(n > 0 && first.lastDirect == second.lastDirect, "fallback on a small mesh");
     FarField f(d, &s, a, m, int(lights.size()), first.lastDirect, 0., true);
     FarField g(d, &s, b, n, int(lights.size()), second.lastDirect, 0., true);
@@ -107,7 +118,8 @@ int main() {
     }
     check(!joined.screen.empty() && spaced.screen.empty(), "rosette screen");
     direct(joined);
-    double err = std::max({compare(t), compare(e), compare(joined, 4, 4), compare(spaced, 4, 3)});
+    double err = std::max(
+        {compare(t), compare(e), compare(joined, 7, 5), compare(joined, 4, 4, false), compare(spaced, 4, 3)});
     std::cout << "max mesh field difference " << err << '\n';
     check(err < 1.e-11, "device subdivision versus host visibility");
 }

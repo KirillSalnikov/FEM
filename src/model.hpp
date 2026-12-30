@@ -85,8 +85,14 @@ struct Shape {
     const Face* panels = nullptr;
     const Rim* rims = nullptr;
     int count = faces;
+    const int* neighbors = nullptr;
+    int pitch = 0;
     EHD const Face& facet(int i) const { return panels ? panels[i] : f[i]; }
     void attach(const Face* p, int n, double radius, const Rim* data = nullptr) {
+        // A new panel array invalidates the device adjacency, in particular
+        // when a host pilot attaches its own copy of a CUDA shape.
+        neighbors = nullptr;
+        pitch = 0;
         rims = data;
         panels = p;
         count = n;

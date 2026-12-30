@@ -165,6 +165,7 @@ int run(const Config& c) {
     if (!c.multilevel()) batch = std::min(batch, c.count);
     Output out(c);
     Buffer<Shape> body(d, 1);
+    Buffer<int> neighbors(d);
     Buffer<Rim> rims(d, c.mesh.rims.size());
     Buffer<Face> panels(d, c.mesh.panels.size() + c.mesh.screen.size());
     if (c.mesh.present()) {
@@ -179,6 +180,13 @@ int run(const Config& c) {
         }
         if (!c.mesh.rims.empty()) rims.set(c.mesh.rims.data());
         shape.attach(panels.p, int(c.mesh.panels.size()), c.mesh.req, rims.p);
+        if (!d.cpu && !c.mesh.neighbors.empty()) {
+            auto flat = c.mesh.packedNeighbors();
+            shape.pitch = c.mesh.transferFan() + 2;
+            neighbors.resize(flat.size());
+            neighbors.set(flat.data());
+            shape.neighbors = neighbors.p;
+        }
     }
     body.set(&shape);
     if (c.tm.enabled) {

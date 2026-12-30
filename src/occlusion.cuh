@@ -38,6 +38,8 @@ struct MeshSend {
         auto bounds = Bounds::of(f, input);
         Line maxT{};
         if (end >= 0) maxT = rayDistance(f, model.panels[end], d);
+        const int* near = model.neighbors ? model.neighbors + origin * model.pitch : nullptr;
+        int count = near ? near[0] : model.count;
         PendingCuts stack;
         stack(input);
         while (stack.n && !stack.failed) {
@@ -45,9 +47,10 @@ struct MeshSend {
             Mask m;
             m.copy_active(stack.pieces[k]);
             int i = stack.resume[k];
-            for (; i < model.count; ++i) {
-                const Face& b = model.panels[i];
-                if (i == origin || i == end || b.hull) continue;
+            for (; i < count; ++i) {
+                int id = near ? near[2 + i] : i;
+                const Face& b = model.panels[id];
+                if (id == origin || id == end || b.hull) continue;
                 if (b.solid >= 0 && (b.solid == f.solid || b.solid == dest)) continue;
                 if (!intersects(b, d, ice, bounds)) continue;
                 auto cut = shadowPlanes(f, b, d, end >= 0, maxT);
@@ -56,7 +59,7 @@ struct MeshSend {
                 subtract(m, cut, stack);
                 break;
             }
-            if (i == model.count) emit(m);
+            if (i == count) emit(m);
         }
         if (stack.failed) add(&out.stats->overflow);
     }
@@ -116,15 +119,85 @@ struct MeshInterface {
         }
     }
 };
+// An assembly is much sparser than the all-face product. First reject
+// unreachable destinations without constructing a polygon. One target
+// is either in the same solid or in another one, never both. The two
+// queues therefore share storage and grow from opposite ends.
+struct SelectTransfers {
+    const Shape* model;
+    const Mode* front;
+    const Split* split;
+    int fan, capacity;
+    int* counts;
+    int* tasks;
+    EHD void operator()(int task) const {
+        int i = task / fan, slot = task - i * fan;
+        const auto& m = front[i];
+        const int from = m.panel % model->count;
+        const int* ids = model->neighbors + from * model->pitch;
+        if (slot >= ids[1]) return;
+        int ice = slot >= ids[0];
+        const auto& event = split[i];
+        int j = event.part[0].ice == ice ? 0 : 1;
+        const auto& ray = event.part[j];
+        if (ray.ice != ice) return;
+        int to = ids[slot + 2];
+        if (!intersects(model->panels[to], ray.wave.d, ice, event.bounds)) return;
+        int key = i * model->count + to;
+        int k = add(counts + ice);
+        tasks[ice ? k : capacity - 1 - k] = j ? ~key : key;
+    }
+};
+template <bool Ice> struct TransferFaces {
+    const Shape* model;
+    const Mode* front;
+    const Split* split;
+    int stride, capacity;
+    const int* counts;
+    const int* tasks;
+    Append next;
+    EHD void operator()(int work) const {
+        int n = counts[int(Ice)];
+        for (unsigned batch = unsigned(work); batch < unsigned(n); batch += unsigned(stride)) {
+            int key = tasks[Ice ? batch : capacity - 1 - batch];
+            int q = key >= 0 ? key : ~key;
+            int i = q / model->count, to = q - i * model->count;
+            const auto& ray = split[i].part[int(key < 0)];
+            const Mode& m = front[i];
+            int from = m.panel % model->count;
+            auto& g = model->panels[to];
+            auto d = ray.wave.d;
+            Mask target;
+            target.copy_active(m.support);
+            push(model->panels[from], g, d, dot(g.n, d), target);
+            if (target.n > Mask::limit) {
+                add(&next.stats->overflow);
+                continue;
+            }
+            if (target.area() <= 1.e-17) continue;
+            MeshSend send{next, m.panel - from + to, ray.wave, 0.};
+            if constexpr (Ice)
+                send.emit(target);
+            else
+                send.visible(*model, target, to, from, -d, false);
+        }
+    }
+};
 struct MaskedNext {
     const Shape* model;
+    int fan;
     const Mode* front;
     const Split* split;
     Append next;
     EHD void operator()(int task) const {
-        int i = task / model->count, to = task % model->count;
+        int i = task / fan, to = task % fan;
         const Mode& m = front[i];
         const int from = m.panel % model->count;
+        if (model->neighbors) {
+            const int* ids = model->neighbors + model->pitch * from;
+            if (to >= ids[1]) return;
+            to = ids[to + 2];
+        }
         if (from == to) return;
         const Face& g = model->panels[to];
         const auto& event = split[i];
@@ -151,15 +224,33 @@ struct MaskedNext {
 // A negative return requests the exact CPU fallback. Neither an overflow
 // nor a truncated queue is allowed to contribute any partial sum.
 inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, int count, int depth,
-                    double tau, Buffer<Mode>& rows, Transport& stats, double flux, double aperture) {
-    Buffer<Mode> left(d, 64 * batch), right(d, 64 * batch);
+                    double tau, Buffer<Mode>& rows, Transport& stats, double flux, double aperture,
+                    int fan = 0) {
+    if (batch < 1 || count < 1 || batch > INT_MAX / std::max(count, 64) || fan < 0 || fan > count)
+        throw std::runtime_error("invalid mesh frontier size, reduce --batch");
+    if (!fan) fan = count;
+    int initial = 64 * batch, reserve = 0;
+    if (fan < count) {
+        size_t freeBytes = d.budget > d.reserved ? d.budget - d.reserved : 0;
+        size_t expected = size_t(batch) * count * (flux > 0. ? 6 : 12);
+        size_t slots = std::min({expected, freeBytes / (10 * sizeof(Mode)), size_t(INT_MAX)});
+        initial = std::max(initial, int(slots));
+        reserve = int(slots);
+    }
+    Buffer<int> tasks(d), counts(d, fan < count ? 2 : 0);
+    Buffer<Mode> left(d, initial), right(d, initial);
     Buffer<Mode>* front = &left;
     Buffer<Mode>* next = &right;
     Buffer<double> threshold(d, batch);
     threshold.clear();
     Buffer<PrismStats> progress(d, 1);
-    Buffer<Split> branches(d);
-    rows.grow(batch * std::max(32, count), 0);
+    Buffer<Split> branches(d, reserve);
+    int capacity = std::max(reserve, batch * std::max(32, count));
+    if (reserve && rows.size < capacity) {
+        rows.resize(capacity);
+        rows.clear();
+    } else
+        rows.grow(capacity, 0);
     int available;
     for (;;) {
         progress.clear();
@@ -189,9 +280,22 @@ inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, i
                                    flux,
                                    aperture,
                                    {rows.p + available, &progress.p->visible, rows.size - available}});
-            if (k < depth)
-                d.run(n * count,
-                      MaskedNext{s, input, branches.p, {next->p, &progress.p->footprint, next->size}});
+            if (k < depth && fan < count &&
+                (size_t(n) * fan <= size_t(tasks.size) ||
+                 size_t(n) * fan * sizeof(int) * 2 < d.budget - d.reserved)) {
+                // The filter writes a fresh pair of lists. Its unused
+                // middle and the previous list are never read.
+                if (tasks.size < n * fan) tasks.resize(size_t(n) * fan);
+                counts.clear();
+                d.run(n * fan, SelectTransfers{s, input, branches.p, fan, n * fan, counts.p, tasks.p});
+                Append dst{next->p, &progress.p->footprint, next->size};
+                int stride = n * std::min(fan, 3);
+                d.run(stride,
+                      TransferFaces<true>{s, input, branches.p, stride, n * fan, counts.p, tasks.p, dst});
+                d.run(n, TransferFaces<false>{s, input, branches.p, n, n * fan, counts.p, tasks.p, dst});
+            } else if (k < depth)
+                d.run(n * fan,
+                      MaskedNext{s, fan, input, branches.p, {next->p, &progress.p->footprint, next->size}});
             r = progress.one();
             if (r.footprint.overflow || r.visible.overflow) return -1;
             check_front(r.footprint.regions, 0);

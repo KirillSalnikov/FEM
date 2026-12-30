@@ -50,8 +50,9 @@ inline int importedTransport(const Config& c, Device& d, const Shape* s, const s
                            level.aperture, int(c.mesh.panels.size()), pilot(c));
     if (c.projected && !d.cpu) {
         Transport attempt;
+        int fan = c.mesh.transferFan();
         int n = occluded(d, s, sun, int(lights.size()), int(c.mesh.panels.size()), level.depth, c.tau, data,
-                         attempt, level.flux, level.aperture);
+                         attempt, level.flux, level.aperture, fan);
         if (n >= 0) {
             accumulate(stats, attempt, true);
             stats.lastDirect = attempt.lastDirect;
@@ -529,6 +530,20 @@ class Integrator {
             int cap = c.projected && !d.cpu ? std::max(32, 8192 / int(c.mesh.panels.size())) : 32;
             for (auto& level : levels) {
                 level.batch = d.cpu ? std::min(16, omp_get_max_threads()) : std::min(level.batch, cap);
+                // The queue of a disjoint assembly can grow quickly in
+                // the air. Use a larger batch only for shallow fronts.
+                if (!d.cpu && c.projected && c.fast && level.depth <= 8 && !c.mesh.neighbors.empty()) {
+                    int cap = level.flux >= 1.e-4   ? 2048
+                              : level.flux >= 1.e-5 ? 1024
+                              : level.flux > 0.     ? 512
+                                                    : 256;
+                    if (level.depth > 5) cap = std::min(cap, 512);
+                    size_t reserve =
+                        size_t(c.mesh.panels.size()) * (size_t(16) << 10) * std::max(4, level.depth);
+                    int n = 1;
+                    while (n < cap && reserve <= d.budget / (2 * n)) n *= 2;
+                    level.batch = std::max(level.batch, n);
+                }
                 // Small fronts starve a wavefront GPU, especially in the
                 // last few bounces. Scale by geometry as well as free VRAM.
                 if (d.cpu || !c.projected || !c.fast || level.depth > 12 || !c.mesh.convex) continue;

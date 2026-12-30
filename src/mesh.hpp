@@ -29,6 +29,27 @@ struct Mesh {
     int components = 0, order = 1, polygonCount = 0;
     bool convex = true, horizontal = false, vertical = false;
     bool present() const { return !panels.empty(); }
+    int transferFan() const {
+        if (neighbors.empty()) return int(panels.size());
+        size_t width = 1;
+        for (auto& f : neighbors) width = std::max(width, f.ice.size() + f.air.size());
+        return int(width);
+    }
+    // Per row: length of the air list, combined length, destinations.
+    // The ordering inside either list matches the input mesh.
+    std::vector<int> packedNeighbors() const {
+        size_t pitch = transferFan() + 2;
+        std::vector<int> flat(neighbors.size() * pitch);
+        for (size_t j = 0; j < neighbors.size(); ++j) {
+            auto& f = neighbors[j];
+            int* b = flat.data() + j * pitch;
+            b[0] = int(f.air.size());
+            b[1] = int(f.air.size() + f.ice.size());
+            std::copy(f.air.begin(), f.air.end(), b + 2);
+            std::copy(f.ice.begin(), f.ice.end(), b + 2 + f.air.size());
+        }
+        return flat;
+    }
     Domain domain() const {
         return {horizontal ? 1. : 2., (vertical ? pi : 2. * pi) / order, horizontal || vertical};
     }
@@ -230,6 +251,7 @@ struct Mesh {
     // half-space of the opposite face. An enclosing vertex box gives
     // a conservative test even for triangular panels.
     void prepareNeighbors() {
+        neighbors.clear();
         if (components < 2 || panels.size() > 1024) return;
         for (const auto& face : panels)
             if (face.solid < 0 || face.rim >= 0) return;
