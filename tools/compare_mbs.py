@@ -32,16 +32,19 @@ def coefficient_error(fem, mbs):
                 lookup.fill(-1)
                 lookup[ids] = np.arange(len(ids))
                 multiplier = 2 if group in (1, 2) else 1
-                for idx, target in zip(rows, block):
-                    values = np.zeros(len(ids), dtype=np.complex128)
-                    for cols, data in t.row(idx):
-                        if (lookup[cols] < 0).any():
-                            raise ValueError("mode outside the expected symmetry sector")
-                        values[lookup[cols]] = data
-                    ref64 = np.asarray(target, dtype=np.complex128)
+                seen = 0
+                for selected, cols, values in t.panels(rows):
+                    positions = lookup[cols]
+                    if (len(cols) != len(ids) or (positions < 0).any() or
+                            len(np.unique(positions)) != len(cols)):
+                        raise ValueError("invalid symmetry sector")
+                    ref64 = np.asarray(block[selected[:, None], positions], dtype=np.complex128)
                     residual = values - ref64
                     delta += multiplier * np.vdot(residual, residual).real
                     norm += multiplier * np.vdot(ref64, ref64).real
+                    seen += len(selected)
+                if seen != len(rows):
+                    raise ValueError("incomplete symmetry sector")
     if not norm > 0. or not np.isfinite(norm + delta):
         raise ValueError("nonfinite data or vanishing reference")
     return {"lin": h["lin"], "lout": h["lout"], "relative_frobenius_pct": 100*np.sqrt(delta / norm)}

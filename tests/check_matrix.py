@@ -33,6 +33,22 @@ def check(binary, root):
     restored = compact.apply(identity)
     np.testing.assert_allclose(dense, restored, rtol=2e-6, atol=1e-8)
     np.testing.assert_allclose(compact.apply(identity[:, 0]), restored[:, 0])
+    gen = np.random.default_rng(413)
+    x = gen.normal(size=(len(identity), 3)) + 1j*gen.normal(size=(len(identity), 3))
+    for mat in (compact, full):
+        # Use the individual bands of the same file, so these checks
+        # isolate panel indexing from independent quadrature errors.
+        expected = np.zeros_like(dense)
+        for i in range(len(expected)):
+            for cols, data in mat.row(i):
+                expected[i, cols] = data
+        np.testing.assert_allclose(mat.apply(x), expected @ x, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(mat.apply(x[:, 1]), expected @ x[:, 1], rtol=1e-12, atol=1e-12)
+        selection = gen.integers(len(dense), size=2*len(dense))
+        rebuilt = np.zeros_like(dense[selection])
+        for pos, cols, block in mat.panels(selection, entries=1):
+            rebuilt[np.ix_(pos, cols)] = block
+        np.testing.assert_array_equal(rebuilt, expected[selection])
     assert compact.entry((2, 1, 0), (1, 0, 0)) == 0j
     assert compact.entry((1, -1, 0), (1, -1, 0)) == restored[0, 0]
     l, m, p = full.in_modes.T
@@ -69,6 +85,19 @@ def check(binary, root):
             pass
         else:
             raise AssertionError("invalid reference accepted")
+    damaged = root / "broken.femt"
+    damaged.write_bytes(path.read_bytes())
+    # Move the first band by one coefficient without changing file length.
+    with damaged.open("r+b") as f:
+        f.readline()
+        f.seek(8, 1)
+        f.write((1).to_bytes(4, "little"))
+    try:
+        Matrix(damaged)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("inconsistent coefficient offsets accepted")
     truncated = root / "truncated.femt"
     truncated.write_bytes(path.read_bytes()[:-1])
     try:

@@ -41,6 +41,20 @@ class Matrix:
         self.shape = tuple(2 * h[k] * (h[k] + 2) for k in ("lout", "lin"))
         self.in_modes = modes(h["lin"])
         self.out_modes = modes(h["lout"])
+        if len(self.ids) != self.shape[1] or (self.ids < 0).any() or (self.ids >= self.shape[1]).any():
+            raise ValueError("invalid input mode indices")
+        # A panel assumes consecutive coefficient and column ranges inside
+        # each row. Check this property before using a mapped file.
+        rows, _, start, n, col = self.bands.T
+        if (rows[0] < 0 or rows[-1] >= self.shape[0] or (rows[1:] < rows[:-1]).any() or
+                (n <= 0).any() or (col < 0).any() or (col.astype(np.int64) + n > ni).any() or
+                start[0] != 0 or int(start[-1]) + int(n[-1]) != nc or
+                (start[:-1].astype(np.int64) + n[:-1] != start[1:]).any() or
+                ((rows[:-1] == rows[1:]) & (col[:-1]+n[:-1] != col[1:])).any()):
+            raise ValueError("invalid row or noncontiguous band layout")
+        # Avoid promoting and scanning the whole mapped int32 column for each row.
+        keys = np.arange(self.shape[0] + 1, dtype='<i4')
+        self._edges = np.searchsorted(self.bands[:, 0], keys)
 
     def row(self, i):
         """Return pairs of (input indices, values) including reflected rows."""
@@ -50,7 +64,7 @@ class Matrix:
         reflected = self.info["vertical"] and m < 0
         if reflected:
             i -= 4 * m
-        first, stop = self.bands[:, 0].searchsorted([i, i + 1])
+        first, stop = self._edges[i:i+2]
         for _, _, start, n, col in self.bands[first:stop]:
             ids = self.ids[col:col+n]
             data = self.values[start:start+n]
@@ -70,15 +84,83 @@ class Matrix:
                 return complex(data[match[0]])
         return 0j
 
+    def panels(self, rows, entries=262144):
+        """Yield (positions within rows, physical column IDs, dense block).
+
+        The file stores rows consecutively in band order. Modes of a
+        given symmetry sector have the same column permutation. Gather
+        several rows per NumPy call without expanding structural zeros.
+        """
+        rows = np.asarray(rows, dtype=np.intp)
+        if rows.ndim != 1 or (rows < 0).any() or (rows >= self.shape[0]).any():
+            raise IndexError("invalid output rows")
+        if entries < 1:
+            raise ValueError("expected a positive coefficient budget")
+        orders = self.out_modes[rows, 1]
+        flip = (orders < 0) & bool(self.info["vertical"])
+        stored = rows - np.where(flip, 4*orders, 0)
+        first = self._edges[stored]
+        stop = self._edges[stored+1]
+        live = np.flatnonzero(first < stop)
+        if not len(live):
+            return
+        begin = np.asarray(self.bands[first[live]])
+        end = np.asarray(self.bands[stop[live]-1])
+        lengths = end[:, 2].astype(np.intp) + end[:, 3] - begin[:, 2]
+        starts = begin[:, 2].astype(np.intp)
+        cols = begin[:, 4].astype(np.intp)
+        if ((starts < 0) | (cols < 0) | (lengths <= 0) |
+                (starts+lengths > len(self.values)) | (cols+lengths > len(self.ids))).any():
+            raise ValueError("invalid band offsets")
+        keys = np.c_[cols, lengths, flip[live]]
+        distinct, group = np.unique(keys, axis=0, return_inverse=True)
+        for k, (col, width, reflected) in enumerate(distinct):
+            members = np.flatnonzero(group == k)
+            ids = np.asarray(self.ids[col:col+width])
+            if reflected:
+                m, p = self.in_modes[ids, 1:].T
+                ids = ids - 4*m
+                column_sign = 1 - 2*((m+p) % 2)
+            step = max(1, entries // int(width))
+            # The view only describes legal row starts. Selecting complete
+            # contiguous rows avoids an index array for every coefficient.
+            windows = np.lib.stride_tricks.sliding_window_view(np.asarray(self.values), width)
+            for i in range(0, len(members), step):
+                sub = members[i:i+step]
+                sel = live[sub]
+                values = windows[starts[sub]]
+                if reflected:
+                    row_sign = 1 - 2*((orders[sel] + self.out_modes[rows[sel], 2]) % 2)
+                    values *= row_sign[:, None]
+                    values *= column_sign
+                yield sel, ids, values
+
     def apply(self, incident):
         """Apply T to a modal vector or stack of columns without expanding T."""
         incident = np.asarray(incident)
         if incident.ndim not in (1, 2) or incident.shape[0] != self.shape[1]:
             raise ValueError("incident array must have shape (Nin,) or (Nin, K)")
         out = np.zeros((self.shape[0],) + incident.shape[1:], dtype=complex)
-        for i in range(len(out)):
-            for ids, data in self.row(i):
-                out[i] += data @ incident[ids]
+        vertical = bool(self.info["vertical"])
+        rows = np.flatnonzero(self.out_modes[:, 1] >= 0) if vertical else np.arange(len(out))
+        columns = incident[:, None] if incident.ndim == 1 else incident
+        result = out[:, None] if incident.ndim == 1 else out
+        k = columns.shape[1]
+        for sel, ids, data in self.panels(rows):
+            r = rows[sel]
+            x = columns[ids]
+            if not vertical:
+                result[r] = data @ x
+                continue
+            # Apply the same mapped coefficients to the reflected input
+            # in the same BLAS call. Only one copy of each row is read.
+            m, p = self.in_modes[ids, 1:].T
+            mirrored = columns[ids - 4*m] * (1 - 2*((m+p) % 2))[:, None]
+            values = data @ np.concatenate((x, mirrored), axis=1)
+            result[r] = values[:, :k]
+            m, p = self.out_modes[r, 1:].T
+            keep = m > 0
+            result[(r - 4*m)[keep]] = values[keep, k:] * (1 - 2*((m+p) % 2))[keep, None]
         return out
 
 
