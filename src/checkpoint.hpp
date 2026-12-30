@@ -31,6 +31,7 @@ inline std::string runIdentity(const Config& c) {
     if (c.mirrorControl) s << "-m";
     if (c.pairBins) s << "-pairs-v1-" << c.pairBins << '-' << c.pairDepth << '-' << c.pairFineDepth;
     if (c.beamFocus) s << "-b1";
+    if (c.coneFocus) s << "-cone2";
     if (c.individual) s << "-i";
     s << ' ' << std::hexfloat << c.n << ' ' << c.mu << ' ' << c.diameter << ' ' << c.sizes.front() << ' '
       << c.lambda << ' ' << c.dimensionless << ' ' << c.wholeCaps << ' ' << c.projected << ' ' << c.seed

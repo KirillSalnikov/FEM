@@ -300,9 +300,11 @@ class Integrator {
         Lattice rule = lattice;
         const bool back = c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.;
         if (back) rule.focusBackscatter(kH, c.diameter);
+        bool cone = c.coneFocus && !back && c.theta[ids.front()] >= ConeDensity::angle;
+        if (cone) rule.focusCone(kH, c.diameter, c.n, c.theta);
         // Long, nearly horizontal orbits cluster at the exact backscatter
         // pole. Elsewhere divergent chains cost more than they save on CUDA.
-        int cycles = c.tirCycles < 0 ? int(d.cpu || back) : c.tirCycles;
+        int cycles = c.tirCycles < 0 ? int(d.cpu || back || cone) : c.tirCycles;
         const bool fine = id == (c.restore ? 3 : 2);
         int nt = int(ids.size());
         Buffer<Mueller> sums(d, nt * shifts);
@@ -349,6 +351,13 @@ class Integrator {
                 int last = active.back();
                 active.pop_back();
                 extend(id, first, end, {last});
+            }
+            if (c.coneFocus && c.theta[active.front()] < ConeDensity::angle &&
+                c.theta[active.back()] >= ConeDensity::angle) {
+                auto split = std::lower_bound(active.begin(), active.end(), ConeDensity::angle,
+                                              [&](int i, double angle) { return c.theta[i] < angle; });
+                extend(id, first, end, std::vector<int>(split, active.end()));
+                active.erase(split, active.end());
             }
             extend(id, first, end, active);
         }
@@ -648,6 +657,7 @@ class Integrator {
     void report(std::ostream& out) const {
         out << ",\"integration\":\"" << (c.adaptive ? "adaptive" : "plan") << "\",\"sampling\":\""
             << (c.beamFocus    ? "beams"
+                : c.coneFocus  ? "cone"
                 : c.prismFocus ? "prism"
                 : c.focus      ? "hollow"
                                : "uniform")

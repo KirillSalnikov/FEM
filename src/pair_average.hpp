@@ -240,14 +240,55 @@ struct PairMean {
         }
         return e;
     }
+    // The scattering plane rolls about q. The Mueller product of a pair
+    // has five harmonics (0, +-2 and +-4). Integrate each at its shifted
+    // frequency, then sum the five exact trigonometric coefficients.
+    static Mueller polarCell(const Packet& t, double step, double L, double K) {
+        Mueller out{};
+        constexpr int count = 5;
+        for (int i = 0; i < t.n; ++i) {
+            const auto& a = t.entries[i];
+            for (int j = 0; j <= i; ++j) {
+                const auto& b = t.entries[j];
+                double outer =
+                    specSinc(.5 * (a.omega - b.omega) * step) * overlap(a.u, b.u, a.xi - b.xi) / count;
+                auto inner = [&](int m) {
+                    if (K == 0. && m != 0) return 0.;
+                    return overlap(a.v * K, b.v * K, (a.eta - b.eta) * K + m, L);
+                };
+                double I = inner(0), plus2 = inner(2), minus2 = inner(-2), plus4 = inner(4),
+                       minus4 = inner(-4);
+                for (int l = 0; l < count; ++l) {
+                    double x = K == 0. ? 0. : pi * l / count;
+                    double wc = outer * (I + (minus2 + plus2) * cos(2 * x) + (minus4 + plus4) * cos(4 * x));
+                    double ws = outer * ((minus2 - plus2) * sin(2 * x) + (minus4 - plus4) * sin(4 * x));
+                    auto A = RingTable::rotate(a.A, cos(x), sin(x));
+                    auto ma = Mueller::from(A);
+                    if (i == j) {
+                        for (int k = 0; k < 16; ++k) out.m[k] += wc * ma.m[k];
+                        continue;
+                    }
+                    auto B = RingTable::rotate(b.A, cos(x), sin(x));
+                    auto mb = Mueller::from(B), mc = Mueller::from(A + B),
+                         ms = Mueller::from(A * Z{0., 1.} + B);
+                    for (int k = 0; k < 16; ++k) {
+                        double sum = ma.m[k] + mb.m[k];
+                        out.m[k] += wc * (mc.m[k] - sum) + ws * (ms.m[k] - sum);
+                    }
+                }
+            }
+        }
+        return out;
+    }
     static Mueller ring(const RingTable& tab) {
-        double step = .5 * pi / tab.bins;
+        double step = .5 * pi / std::max(tab.bins, 1);
         Mueller m{};
         for (int j = 0; j < tab.bins; ++j) {
             auto e = cell(tab.packets[j], step);
             for (int k = 0; k < 16; ++k) m.m[k] += e.m[k];
         }
-        for (double& x : m.m) x *= 6. / (4. * pi * tab.a * tab.b * tab.bins);
+        if (tab.bins)
+            for (double& x : m.m) x *= 6. / (4. * pi * tab.a * tab.b * tab.bins);
         if (tab.caps > 0) {
             double w = 2. / (4. * pi * tab.a * tab.a * tab.caps);
             for (int j = 0; j < tab.caps; ++j) {
@@ -255,7 +296,14 @@ struct PairMean {
                 for (int k = 0; k < 16; ++k) m.m[k] += w * e.m[k];
             }
         }
-        if (tab.turns > 0) {
+        if (tab.polar) {
+            double w = 6. / (4. * pi * tab.kW * tab.turns);
+            for (int j = 0; j < tab.turns; ++j) {
+                auto e = polarCell(tab.packets[j + tab.bins + tab.caps], pi * .5 / tab.turns, tab.polarLimit,
+                                   tab.polarW);
+                for (int k = 0; k < 16; ++k) m.m[k] += w * e.m[k];
+            }
+        } else if (tab.turns > 0) {
             double w = 6. / (4. * pi * tab.kW * tab.kW * (.5 / tab.ic) * tab.turns);
             for (int j = 0; j < tab.turns; ++j) {
                 auto e = cell(tab.packets[j + tab.bins + tab.caps], pi * .5 / tab.turns, tab.limitY);
@@ -286,14 +334,20 @@ struct PairControl {
             first.push_back(count);
             // The pole has no azimuth. Its Stokes rotation is integrated
             // separately. Keep the ordinary control there.
-            if (cv.gain > 0. && theta < 180. - 1.e-7) {
-                cv.echo = {n, cv.a, cv.b, cv.inverseChord, nullptr, nc};
-                count += n + nc;
+            if (cv.gain > 0. && (theta < 180. - 1.e-7 || (theta == 180. && c.coneFocus))) {
+                bool pole = theta >= 180. - 1.e-7;
+                cv.echo = {pole ? 0 : n, cv.a, cv.b, cv.inverseChord, nullptr, pole ? 0 : nc};
+                if (!pole) count += n + nc;
                 if (theta >= 120.) {
                     double kW = kH * c.diameter * .5, cs = cos(theta * pi / 360.);
                     cv.echo.turns = n;
                     cv.echo.kW = kW;
-                    cv.echo.ic = .5 / cs;
+                    cv.echo.ic = pole ? 0. : .5 / cs;
+                    if (c.coneFocus && theta >= 175.) {
+                        cv.echo.polar = true;
+                        cv.echo.polarW = pole ? 0. : kW * cs;
+                        cv.echo.polarLimit = pole ? pi * .5 : fmin(pi * .5, 4. * pi / (kW * cs));
+                    }
                     cv.echo.limitY = fmin(4. * pi, .36 * kW * cs);
                     count += n;
                 }
@@ -311,16 +365,18 @@ struct PairControl {
             Buffer<Mode> data(host);
 #pragma omp for schedule(dynamic)
             for (int i = 0; i < int(c.theta.size()); ++i)
-                if (controls[i].echo.bins) try {
+                if (controls[i].echo.bins || controls[i].echo.turns) try {
                         auto& cv = controls[i];
                         auto dst = entries.data() + first[i];
                         auto solve = [&](Packet* row, pairs::Family family, int size) {
                             pairs::trace(row, family, c.theta[i], size, shape, c.diameter * .5, kH, depth,
                                          c.tau, flux, aperture, host, data);
                         };
-                        solve(dst, pairs::Family::Wall, n);
-                        solve(dst + n, pairs::Family::Cap, nc);
-                        if (cv.echo.turns) solve(dst + n + nc, pairs::Family::Turn, n);
+                        if (cv.echo.bins) {
+                            solve(dst, pairs::Family::Wall, n);
+                            solve(dst + n, pairs::Family::Cap, nc);
+                        }
+                        if (cv.echo.turns) solve(dst + cv.echo.bins + cv.echo.caps, pairs::Family::Turn, n);
                         cv.echo.packets = dst;
                         cv.expectation = pairs::PairMean::ring(cv.echo);
                     } catch (...) {
@@ -332,7 +388,7 @@ struct PairControl {
         rays.resize(entries.size());
         rays.set(entries.data());
         for (size_t i = 0; i < controls.size(); ++i)
-            if (controls[i].echo.bins) controls[i].echo.packets = rays.p + first[i];
+            if (controls[i].echo.bins || controls[i].echo.turns) controls[i].echo.packets = rays.p + first[i];
         setupMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
 };

@@ -92,12 +92,31 @@ def pair_control(*binaries):
                 reference = out
             else:
                 require(compare(out, reference) < 3e-8, "pair controls CPU/CUDA")
+        # No sample may depend on the adaptive decisions for neighboring angles.
+        # Check the transition to the cone, and the pole where the scattering
+        # plane is integrated separately.
+        plan.write_text("theta_deg,N_level0,N_level1,N_level2,phi_points\n" +
+                        "".join(f"{angle},8,8,8,8\n" for angle in [91, 174, 175, 179.1, 179.99, 180]))
+        for j, binary in enumerate(binaries):
+            common = (*opts, "--sampling", "cone")
+            meta, out, _ = run(binary, *common, "--pair-depth", 4, "--pair-fine-depth", 7)
+            require(meta["sampling"] == "cone", "wrong density reported")
+            _, copied, _ = run(binary, *common, "--pair-depth", 7)
+            require(compare(out, copied) < 3e-8, "pair controls fail to telescope in cone")
+            _, regular, _ = run(binary, *opts, "--pair-depth", 7)
+            require(compare(out[:2], regular[:2]) < 3e-8, "sampling changed outside cone")
+            if j == 0:
+                reference = out
+            else:
+                require(compare(out, reference) < 3e-8, "cone sampling CPU/CUDA")
         for extra in [("--pair-depth", 2), ("--pair-fine-depth", 4), ("--pair-control", 0),
                       ("--pair-control", 4, "--caps", "split"),
                       ("--pair-control", 4, "--diffraction", "surface"),
                       ("--pair-control", 4, "--pair-depth", 9)]:
             run(binaries[0], *opts[:-2], *extra, fail=True)
         run(binaries[0], "--mu", .8, "--ka", 1000, "--fullauto", "--pair-control", 16, fail=True)
+        for extra in [("--mu", .8), ("--symmetry", "none"), ("--theta-range", 0, 174)]:
+            run(binaries[0], "--ka", 1000, "--fullauto", "--sampling", "cone", *extra, fail=True)
 
 
 def tir_orbits(*binaries):

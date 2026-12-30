@@ -47,6 +47,38 @@ struct RingTable {
     int caps = 0;
     int turns = 0;
     double kW = 0., ic = 0., limitY = 0.;
+    bool polar = false;
+    double polarLimit = 0., polarW = 0.;
+    EHD static Jones rotate(Jones A, double c, double s) {
+        const Jones R{{c, 0.}, {s, 0.}, {-s, 0.}, {c, 0.}};
+        return R * A * R;
+    }
+    EHD bool polarSample(Vec d, Vec s, int index, Jones& field) const {
+        constexpr double z = .86602540378443864676;
+        Vec n = index == 0 ? Vec{1., 0., 0.} : Vec{.5, index == 1 ? z : -z, 0.};
+        Vec q = (d - s) * ih;
+        double u = dot(q, n);
+        if (fabs(u) * kW >= 4. * pi) return false;
+        Vec p = -(s + d);
+        if (ic > 0. && dot(p, n) < 0.) {
+            n = -n;
+            u = -u;
+        }
+        Vec v{n.y, -n.x, 0.};
+        double a = dot(v, q), b = q.z;
+        double alpha = 0.;
+        if (ic > 0.) {
+            double sn = fabs(b) * dot(v, p) * (a < 0. ? -1. : 1.) - fabs(a) * p.z * (b < 0. ? -1. : 1.);
+            alpha = atan2(sn, dot(p, n));
+            if (fabs(alpha) > polarLimit) return false;
+        }
+        double psi = atan2(fabs(b), fabs(a));
+        double step = pi * .5 / turns;
+        int j = lo(int(psi / step), turns - 1);
+        auto A = packets[bins + caps + j].field(-kW * u, polarW * alpha, psi - step * (j + .5));
+        field = ic > 0. ? rotate(A, cos(alpha), sin(alpha)) : A;
+        return true;
+    }
     // A half-turn about n puts -(s+d) along n. Diagonalise the
     // two tangent detunings with the pulled-back direction of d-s.
     EHD bool turnSample(Vec d, Vec s, Jones& field, double& jac) const {

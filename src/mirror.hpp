@@ -110,16 +110,22 @@ struct MirrorControl {
     EHD void remove(Mueller& m, Vec d, Vec s, double factor = 1.) const {
         if (!echo.bins) {
             correct(m, -factor * spike(d, s));
-            return;
+            if (!echo.turns) return;
         }
         Jones wave{};
         double jac;
         constexpr int active[8] = {0, 1, 4, 5, 10, 11, 14, 15};
-        if (echo.sample(d, s, wave, jac)) {
+        if (echo.bins && echo.sample(d, s, wave, jac)) {
             auto cv = Mueller::from(wave);
             for (int j = 0; j < 8; ++j) m.m[active[j]] -= factor * jac * cv.m[active[j]];
         }
-        if (echo.turns && echo.turnSample(d, s, wave, jac)) {
+        if (echo.polar) {
+            for (int i = 0; i < 3; ++i)
+                if (echo.polarSample(d, s, i, wave)) {
+                    auto cv = Mueller::from(wave);
+                    for (int j = 0; j < 8; ++j) m.m[active[j]] -= factor * cv.m[active[j]];
+                }
+        } else if (echo.turns && echo.turnSample(d, s, wave, jac)) {
             auto cv = Mueller::from(wave);
             for (int j = 0; j < 8; ++j) m.m[active[j]] -= factor * jac * cv.m[active[j]];
         }
@@ -127,7 +133,7 @@ struct MirrorControl {
     EHD void restore(Mueller& m, double factor) const {
         if (!echo.bins) {
             correct(m, factor * mean);
-            return;
+            if (!echo.turns) return;
         }
         constexpr int active[8] = {0, 1, 4, 5, 10, 11, 14, 15};
         for (int j = 0; j < 8; ++j) m.m[active[j]] += factor * expectation.m[active[j]];

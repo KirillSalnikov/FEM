@@ -1,6 +1,7 @@
 #pragma once
 #include "average.cuh"
 #include "owen.hpp"
+#include "cone.hpp"
 #include <array>
 #include <cstdint>
 #include <map>
@@ -92,6 +93,7 @@ class Lattice {
     int bits = 0;
     bool focused;
     bool sideNormal = false;
+    ConeDensity cone;
     // The balanced generating vector was selected using the shortest
     // dual vectors of dyadic rules, before comparing the optical output.
     // Extended changes only bits above bit 15, so all prefixes up to
@@ -123,6 +125,9 @@ class Lattice {
         x.s = 2. / kH;
         y.s = 10. / (kH * diameter);
     }
+    void focusCone(double kH, double diameter, double index, const std::vector<double>& theta) {
+        cone.setup(kH, diameter, index, theta);
+    }
     void sample(Light& l, Rotation& a, unsigned i, int rep) const {
         double u, v;
         uint32_t w;
@@ -142,7 +147,9 @@ class Lattice {
             if (bits) w = (w >> bits) | (w << (32 - bits));
         }
         double weight = 1.;
-        if (sideNormal) {
+        if (cone.n)
+            weight = cone.apply(u, v);
+        else if (sideNormal) {
             double px = x.invert(u, .055, 0., 0.);
             double py = y.invert(v, (.52 + .045 * x.density(u)) / px, 0., 0.);
             weight = 1. / (px * py);
