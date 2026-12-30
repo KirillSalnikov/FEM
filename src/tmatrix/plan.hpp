@@ -50,10 +50,15 @@ struct Plan {
         }
         return groups;
     }
-    explicit Plan(const Config& c, double req) {
+    explicit Plan(const Config& c, double req, int storedOrder = 0, bool h = false, bool v = false) {
         rot = c.useSymmetry ? (c.mesh.present() ? c.mesh.order : 6) : 1;
         vertical = c.useSymmetry && (!c.mesh.present() || c.mesh.vertical);
         horizontal = c.useSymmetry && (!c.mesh.present() || c.mesh.horizontal);
+        if (storedOrder) {
+            rot = storedOrder;
+            horizontal = h;
+            vertical = v;
+        }
         double radius = .5 * sqrt(1. + c.diameter * c.diameter);
         if (c.mesh.present()) {
             radius = 0.;

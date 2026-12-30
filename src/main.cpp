@@ -1,6 +1,7 @@
 #include "cli.hpp"
 #include "multilevel.hpp"
 #include "tmatrix/solve.cuh"
+#include "tmatrix/restore.cuh"
 #include <optional>
 #include <chrono>
 #include <omp.h>
@@ -153,6 +154,7 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
 int run(const Config& c) {
     auto start = Clock::now();
     if (c.threads) omp_set_num_threads(c.threads);
+    if (!c.tm.source.empty()) return tm::reaverage<Output>(c, start);
     Shape shape(c.n, c.diameter, c.mu, c.wholeCaps);
     if (c.tm.dry) return tm::preview(c, c.mesh.present() ? c.mesh.req : shape.req);
     Device d(c.cpu);

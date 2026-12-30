@@ -43,6 +43,7 @@ Illumination and detectors (all angles in degrees)
 
 Transition matrix (one size, default projected, depth 8)
   --tmatrix                project the Jones kernel and average the finite expansion
+  --from-tmatrix FILE      average a saved FEM-T1 on a new theta grid, skipping ray tracing
   --lin L --lout L         incident and outgoing multipole orders
   --nt N --nphi P --nout M full incident grid N x P, outgoing grid M x 2M
   --build-only             construct and save the matrix without its average
@@ -134,6 +135,7 @@ struct TRequest {
     bool enabled = false, buildOnly = false, meanOnly = false, dry = false;
     bool nodal = false, checkLin = false, scaledCache = false;
     int waveCacheMiB = 0;
+    std::filesystem::path source;
     bool construct() const { return !(meanOnly && nodal); }
     int lin = 0, lout = 0, nt = 0, nphi = 0, nout = 0, orderParts = 0;
 };
@@ -218,10 +220,14 @@ struct Config {
              grid = false, uniform = false;
         double height = 0., start = 0., stop = 180.;
         int points = 181;
-        std::string filename, meshFile;
+        std::string filename, meshFile, rebuildOption;
         bool obj = false;
         for (int i = 1; i < argc; ++i) {
             const std::string k = argv[i];
+            if (k != "--from-tmatrix" && k != "--theta-range" && k != "--theta-points" && k != "--ntheta" &&
+                k != "--theta-grid-file" && k != "--output" && k != "--backend" && k != "--threads" &&
+                k != "--precision" && k != "--dimensionless")
+                rebuildOption = k;
             auto next = [&]() -> std::string {
                 if (++i >= argc) throw std::invalid_argument("missing value after " + k);
                 return argv[i];
@@ -230,6 +236,11 @@ struct Config {
             if (k == "--help" || k == "-h") {
                 std::cout << usage;
                 std::exit(0);
+            } else if (k == "--from-tmatrix") {
+                if (!tm.source.empty()) throw std::invalid_argument("specify one T-matrix file");
+                tm.source = next();
+                if (tm.source.empty()) throw std::invalid_argument("empty T-matrix path");
+                tm.enabled = tm.meanOnly = true;
             } else if (k == "--tmatrix") {
                 tm.enabled = true;
             } else if (k == "--lin" || k == "--lout" || k == "--nt" || k == "--nphi" || k == "--nout") {
@@ -453,6 +464,8 @@ struct Config {
             else
                 throw std::invalid_argument("unknown option " + k + ", try --help");
         }
+        if (!tm.source.empty() && !rebuildOption.empty())
+            throw std::invalid_argument(rebuildOption + " is incompatible with --from-tmatrix");
         if (!meshFile.empty()) {
             if (particle || ratio || scice || caps != "auto")
                 throw std::invalid_argument("choose just one mesh or built-in shape");

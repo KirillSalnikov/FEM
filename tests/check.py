@@ -489,6 +489,30 @@ def transition(cpu, gpu=None):
                     20*h["bands"] + 4*h["ids"] + h["value_bytes"] == dry["file_payload_bytes"] and
                     f.tell() + dry["file_payload_bytes"] == matrix.stat().st_size,
                     "inconsistent transition matrix header")
+        # Re-evaluate the angular grid from a build-only file. The
+        # coefficient layout is data, never a set of trusted offsets.
+        for exe in filter(None, [cpu, gpu]):
+            meta, replayed, _ = run(exe, "--from-tmatrix", matrix, "--theta-points", 15)
+            require(meta["loaded"] and not meta["constructed"] and meta["ka"] == 3 and
+                    compare(replayed, direct) < 1.e-7, "loaded operator differs from a fresh projection")
+            _, half, _ = run(exe, "--from-tmatrix", matrix, "--theta-points", 8)
+            require(compare(half, direct[::2]) < 1.e-7, "new detector grid")
+        for extra in (("--from-tmatrix", matrix), ("--ka", 5), ("--fullauto",), ("--mu", 0),
+                      ("--symmetry", "none"), ("--build-only",)):
+            run(cpu, "--from-tmatrix", matrix, *extra, fail=True)
+
+        contents = matrix.read_bytes()
+        header, payload = contents.split(b"\n", 1)
+        for bad in (b"{}", contents[:-1], contents+b"x", contents[:-8]+b"\xff"*8,
+                    header+b"\n"+b"\xff"*8+payload[8:], contents.replace(b'"ids":', b'"ids":1,"ids":')):
+            matrix.write_bytes(bad)
+            run(cpu, "--from-tmatrix", matrix, fail=True)
+        matrix.write_bytes(contents)
+        path.symlink_to(matrix)
+        attempt = subprocess.run([cpu, "--from-tmatrix", str(matrix), "--output", str(path)],
+                                 capture_output=True)
+        require(attempt.returncode and matrix.read_bytes() == contents, "overwrote input T-matrix")
+        path.unlink()
         matrix.unlink()
         status("--mean-only")
         require(not matrix.exists() and path.exists(), "wrong mean-only output")
@@ -514,6 +538,17 @@ def transition(cpu, gpu=None):
             _, a, _ = run(cpu, *args)
             _, b, _ = run(gpu, *args)
             require(compare(a, b) < 2e-7, "mesh projection")
+        with tempfile.TemporaryDirectory() as work:
+            fn = Path(work)/"cached.csv"
+            cmd = ["--ka", "4", "--tmatrix", "--depth", "2", "--obj", "examples/tetra.obj",
+                   "--lin", "10", "--lout", "6", "--precision", "mixed", "--output", str(fn)]
+            subprocess.run([gpu, *cmd], check=True, capture_output=True)
+            saved = fn.with_name("cached_T.femt")
+            for exe in (gpu, cpu):
+                meta, output, _ = run(exe, "--from-tmatrix", saved)
+                require(meta["coefficient_bytes"] == 8 and
+                        meta["working_coefficient_bytes"] == (8 if exe == gpu else 16)
+                        and compare(table(fn), output) < 1.e-5, "reading mixed geometry matrix")
         # A trace may feed more than one packed FFT panel. Test a
         # deliberately short final panel as well as an explicit batch cap.
         args = ["--ka", 14, "--scice-column", "--depth", 5, "--tmatrix", "--mean-only",
