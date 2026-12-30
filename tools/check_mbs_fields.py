@@ -30,13 +30,17 @@ def detectors(beta, gamma):
 
 
 def mbs(args, ka, poses, keep):
-    # The --k-eq and --particle-file arguments override the two positional
-    # dimensions in the legacy worker protocol. Nothing is fitted to FEM.
+    # The native geometry flags following --optics override the legacy
+    # positional dimensions. Both calculations use the volume radius.
     cmd = [args.worker, "--trace-cutoff-jones", "1e-7"]
     if keep:
         cmd += ["--keep-fragments"]
     cmd += ["1", ".7", "1.3116", ".532", str(args.depth), "0", "--optics", "0.0", "1",
-            "--k-eq", str(ka), "--particle-file", args.particle_file]
+            "--k-eq", str(ka)]
+    if args.scice_column:
+        cmd += ["--particle", "1", "1", str(args.aspect)]
+    else:
+        cmd += ["--particle-file", args.particle_file]
     buffer = b"".join(detectors(*pair) for pair in poses)
     result = subprocess.run(cmd, input=buffer, stdout=subprocess.PIPE,
                             env=dict(os.environ, PO_CPU_INPUTS="1"), check=True)
@@ -45,15 +49,17 @@ def mbs(args, ka, poses, keep):
 
 def fem(args, ka, poses):
     fields = []
+    geometry = (["--scice-column", "--caps", "whole"] if args.scice_column else
+                ["--particle-file", args.particle_file, "--shadow", args.shadow])
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "matrix.csv"
         for beta, gamma in poses:
-            cmd = [args.fem, "--particle-file", args.particle_file, "--ka", str(ka),
+            cmd = [args.fem, *geometry, "--ka", str(ka),
                    "--ri", "1.3116", "0", "--wavelength-um", ".532", "--jones",
                    "--beta", str(np.rad2deg(beta)), "--gamma", str(np.rad2deg(gamma)),
                    "--theta-points", "181", "--depth", str(args.depth), "--cutoff", "1e-7",
-                   "--diffraction", "projected", "--shadow", args.shadow,
-                   "--precision", "double", "--output", path]
+                   "--diffraction", "projected", "--min-flux", str(args.min_flux),
+                   "--min-aperture", str(args.min_aperture), "--precision", "double", "--output", path]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode:
                 raise RuntimeError(proc.stderr)
@@ -70,27 +76,56 @@ def delta(x, y, poses):
         raise ValueError("nonfinite field or vanishing denominator")
     ratios = 100 * np.linalg.norm(x - y, axis=(1, 2)) / scale
     worst = np.argmax(ratios)
+    def relative(selection):
+        norm = np.linalg.norm(y[:, selection])
+        if norm == 0:
+            return None
+        return 100 * np.linalg.norm(x[:, selection] - y[:, selection]) / norm
+
+    # A narrow forward peak can dominate the ordinary norm. At each
+    # angle also sum the squared differences over the same incident grid.
+    reference = np.linalg.norm(y, axis=(0, 2))
+    valid = np.flatnonzero(reference > 0)
+    error = 100 * np.linalg.norm(x - y, axis=(0, 2))[valid] / reference[valid]
+    i = np.argmax(error)
     return {"median_pct": np.median(ratios), "max_pct": ratios[worst],
-            "worst_beta_gamma_deg": np.rad2deg(poses[worst]).tolist()}
+            "worst_beta_gamma_deg": np.rad2deg(poses[worst]).tolist(),
+            "angles_with_reference": int(len(valid)), "angle_max_pct": error[i],
+            "worst_theta_deg": int(valid[i]), "forward_pct": relative(0),
+            "side_pct": relative(slice(1, 180)), "back_pct": relative(180)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fem", type=Path, default=Path("bin/fem_cpu"))
     parser.add_argument("--worker", type=Path, required=True, help="MBS-fast experiments/po_tmatrix/po_jones")
-    parser.add_argument("--particle-file", type=Path, required=True)
+    geom = parser.add_mutually_exclusive_group(required=True)
+    geom.add_argument("--particle-file", type=Path)
+    geom.add_argument("--scice-column", action="store_true", help="solid ScIce column at 0.532 um")
     parser.add_argument("--shadow", choices=["silhouette", "convex-hull"], default="convex-hull")
     parser.add_argument("--ka", type=float, nargs="+", default=[40., 200., 1000., 10000.])
     parser.add_argument("--count", type=int, default=48)
+    parser.add_argument("--min-flux", type=float, default=0., help="optional FEM throughput cutoff")
+    parser.add_argument("--min-aperture", type=float, default=0., help="optional FEM exit-patch cutoff")
     parser.add_argument("--depth", type=int, default=8)
     args = parser.parse_args()
     if args.count < 1 or args.depth < 1 or any(not 0 < k < np.inf for k in args.ka):
         parser.error("positive size, number of directions and depth required")
+    if not all(0 <= v < np.inf for v in (args.min_flux, args.min_aperture)):
+        parser.error("nonnegative finite screening thresholds required")
     poses = [angles(i, args.count) for i in range(args.count)]
     for k in args.ka:
+        if args.scice_column:
+            plan = subprocess.check_output([args.fem, "--scice-column", "--ka", str(k),
+                                           "--wavelength-um", ".532", "--tmatrix", "--dry-run"], text=True)
+            args.aspect = json.loads(plan)["D_over_H"]
+            geometry = {"shape": "scice-column", "D_over_H": args.aspect}
+        else:
+            geometry = {"file": str(args.particle_file), "shadow": args.shadow}
         x = fem(args, k, poses)
-        report = {"file": str(args.particle_file), "ka": k, "depth": args.depth, "count": len(poses),
-                  "shadow": args.shadow, "default": delta(x, mbs(args, k, poses, False), poses),
+        report = {**geometry, "ka": k, "depth": args.depth, "count": len(poses),
+                  "min_flux": args.min_flux, "min_aperture": args.min_aperture,
+                  "default": delta(x, mbs(args, k, poses, False), poses),
                   "keep_fragments": delta(x, mbs(args, k, poses, True), poses)}
         print(json.dumps(report, allow_nan=False), flush=True)
 
