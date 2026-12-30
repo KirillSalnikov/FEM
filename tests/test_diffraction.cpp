@@ -130,20 +130,21 @@ static double poles() {
     auto rotation = [](double t) { return Jones{{cos(t), 0}, {-sin(t), 0}, {sin(t), 0}, {cos(t), 0}}; };
     Jones mirror{{1., 0}, {}, {}, {-1., 0}};
     double worst = 0.;
-    for (double angle : {0., 180.}) {
-        auto analytic = Mueller::from(j);
-        analytic.isotropic_symmetry(angle);
-        Mueller explicit_sum{};
-        for (int p = 0; p < 16; ++p) {
-            double t = 2. * pi * p / 16;
-            Jones a = rotation(angle == 0. ? -t : t) * j * rotation(t);
-            for (Jones q : {a, mirror * a * mirror}) {
-                const auto m = Mueller::from(q);
-                for (int k = 0; k < 16; ++k) explicit_sum.m[k] += m.m[k] / 32.;
+    for (bool paired : {true, false})
+        for (double angle : {0., 180.}) {
+            auto analytic = Mueller::from(j);
+            analytic.isotropic_symmetry(angle, paired);
+            Mueller explicit_sum{};
+            for (int p = 0; p < 16; ++p) {
+                double t = 2. * pi * p / 16;
+                Jones a = rotation(angle == 0. ? -t : t) * j * rotation(t);
+                for (Jones q : {a, paired ? mirror * a * mirror : a}) {
+                    const auto m = Mueller::from(q);
+                    for (int k = 0; k < 16; ++k) explicit_sum.m[k] += m.m[k] / 32.;
+                }
             }
+            for (int k = 0; k < 16; ++k) worst = std::max(worst, fabs(analytic.m[k] - explicit_sum.m[k]));
         }
-        for (int k = 0; k < 16; ++k) worst = std::max(worst, fabs(analytic.m[k] - explicit_sum.m[k]));
-    }
     return worst;
 }
 int main() {

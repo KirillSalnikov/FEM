@@ -164,6 +164,51 @@ def checkpoint(cpu):
         attempt("truncated",32,1,"--resume",path)
 
 
+def meshes(cpu, gpu=None):
+    """Off-block terms, orientation symmetry, visibility and input validation."""
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    tetra, elbow = examples / "tetra.obj", examples / "elbow.obj"
+    opts = ["--ka", 67, "--depth", 7, "--theta-points", 37, "--diffraction", "projected"]
+    for file in [tetra, elbow]:
+        args = [*opts, "--obj", file, "--orientations", 23, "--phi-points", 4,
+                "--precision", "double", "--batch", 11]
+        meta, x, _ = run(cpu, *args)
+        require(meta["mirror"] == int(file == elbow) and meta["convex"] == int(file == tetra),
+                "incorrect symmetry or convexity")
+        mixed = max(abs(row[k+2]) for row in x for k in (2, 3, 6, 7, 8, 9, 12, 13))
+        require((mixed == 0) == (file == elbow), "forced mirror on asymmetric mesh")
+        if gpu:
+            info, y, _ = run(gpu, *args)
+            require(info["mesh_transport"] == "cuda" and info["host_fallback_batches"] == 0,
+                    "small mesh unexpectedly fell back to the CPU")
+            require(compare(x, y) < 1.e-7, "mesh device transport and reduction")
+        _, fixed, a = run(cpu, *opts, "--obj", file, "--jones")
+        if gpu:
+            _, device, b = run(gpu, *opts, "--obj", file, "--jones")
+            require(compare(a, b) < 1.e-7 and compare(fixed, device) < 1.e-7, "mesh Jones")
+    with tempfile.TemporaryDirectory() as work:
+        obj = Path(work) / "copy.obj"
+        mbs = obj.with_suffix(".particle")
+        points = [line.split()[1:] for line in tetra.read_text().splitlines() if line.startswith("v ")]
+        faces = [list(map(int, line.split()[1:])) for line in tetra.read_text().splitlines()
+                 if line.startswith("f ")]
+        # An erroneous symmetry header may not remove any part of the SO(3) domain.
+        mbs.write_text("0\n0\n90 60\n\n" + "\n\n".join(
+            "\n".join(" ".join(points[i-1]) for i in f) for f in faces))
+        obj.write_text("".join("v " + " ".join(p) + "\n" for p in points) + "".join(
+            "f " + " ".join(str(i-5) + "/1/1" for i in reversed(f)) + "\n" for f in faces))
+        flags = [*opts, "--orientations", 5]
+        meta, x, _ = run(cpu, *flags, "--particle-file", mbs)
+        _, y, _ = run(cpu, *flags, "--obj", obj)
+        require(meta["gamma_range_deg"] == 360 and meta["cosine_range"] == 2, "trusted symmetry header")
+        require(compare(x, y) < 1.e-8, "file format or vertex winding")
+        obj.write_text(obj.read_text().rsplit("f ", 1)[0])
+        run(cpu, *opts, "--obj", obj, fail=True)
+        for args in [("--scice-column",), ("--mu", 0), ("--particle-file", mbs),
+                     ("--symmetry", "force"), ("--fullauto", "--sampling", "prism")]:
+            run(cpu, "--obj", tetra, *opts, *args, fail=True)
+
+
 def main():
     cpu = sys.argv[1]
     for binary in sys.argv[1:]:
@@ -227,6 +272,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    meshes(*sys.argv[1:])
     checkpoint(cpu)
     lattice(*sys.argv[1:])
     print("CLI checks passed")

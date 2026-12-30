@@ -10,6 +10,15 @@ namespace eik {
 inline std::string runIdentity(const Config& c) {
     std::ostringstream s;
     s << "FEM-ML-2";
+    if (!c.useSymmetry) s << "-sphere";
+    if (c.mesh.present()) {
+        s << "-mesh " << std::hexfloat << c.mesh.req << ' ' << c.mesh.panels.size() << ' '
+          << c.domain.cosineRange << ' ' << c.domain.gammaRange << ' ' << c.domain.mirror;
+        for (auto& f : c.mesh.panels) {
+            for (Vec v : {f.a, f.u, f.v}) s << ' ' << v.x << ' ' << v.y << ' ' << v.z;
+            s << ' ' << f.tri;
+        }
+    }
     if (c.extendedLattice) s << "-e";
     if (c.mirrorControl) s << "-m";
     if (c.individual) s << "-i";

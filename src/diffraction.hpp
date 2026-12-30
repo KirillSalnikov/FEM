@@ -76,13 +76,14 @@ struct Source {
     Vec carrier;
     double delay, jac;
     int face, index;
+    bool shadow = false;
 };
 // The incident and reflected waves have exactly the same tangential
 // phase on the patch. Evaluate both traces on the incident side.
 // For total reflection this keeps the nonzero tangential field even
 // though no transmitted geometrical ray propagates into the air.
 EHD Source source(const Shape& s, int face, const Mask& m, Vec d, Jones a, double delay, int id) {
-    const Face& f = s.f[face];
+    const Face& f = s.facet(face);
     double ni = dot(d, f.n) > 0. ? s.n : 1.;
     Branch b[2];
     int count = split(f, d, s.n, b);
@@ -113,7 +114,7 @@ struct Detector {
 EHD Jones radiate(const Face& f, const Mask& m, const Source& a, const Detector& out, double kH) {
     Vec q = a.carrier - out.d;
     // The projected incident silhouette lies in the central plane d.x=0.
-    if (a.face >= faces) q = q - a.carrier * dot(q, a.carrier);
+    if (a.shadow) q = q - a.carrier * dot(q, a.carrier);
     double u = kH * dot(q, f.u), v = kH * dot(q, f.v);
     Vec x = f.point(m.v[0].x, m.v[0].y);
     Z phase = cis(kH * (a.delay + dot(q, x)));
@@ -123,14 +124,18 @@ EHD Jones radiate(const Face& f, const Mask& m, const Source& a, const Detector&
 // Stokes order (I,Q,U,V), U = -2 Re(Ep Es*), V = 2 Im(Ep Es*).
 struct Mueller {
     double m[16];
-    // D6h supplies the reflected orientation with identical weight. At
-    // either pole integrate the choice of scattering plane analytically.
-    void isotropic_symmetry(double theta_deg) {
-        for (int p = 0; p < 16; ++p)
-            if ((p / 4 < 2) != (p % 4 < 2)) m[p] = 0.;
+    // A verified reflection identifies orientations of equal weight.
+    // A chiral particle keeps all four 2-by-2 blocks. On either pole
+    // integrate the choice of the scattering plane analytically.
+    void isotropic_symmetry(double theta_deg, bool reflected = true) {
+        if (reflected)
+            for (int p = 0; p < 16; ++p)
+                if ((p / 4 < 2) != (p % 4 < 2)) m[p] = 0.;
         if (theta_deg == 0. || theta_deg == 180.) {
             double sign = theta_deg == 0. ? 1. : -1.;
-            m[1] = m[4] = m[11] = m[14] = 0.;
+            m[1] = m[2] = m[4] = m[8] = m[7] = m[11] = m[13] = m[14] = 0.;
+            m[6] = .5 * (m[6] - sign * m[9]);
+            m[9] = -sign * m[6];
             m[5] = .5 * (m[5] + sign * m[10]);
             m[10] = sign * m[5];
         }

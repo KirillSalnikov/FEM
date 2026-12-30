@@ -46,7 +46,7 @@ struct UV {
 struct Face {
     Vec a, u, v, n, dualU, dualV;
     int tri;
-    bool hex = false;
+    bool hex = false, hull = false;
     double area;
     EHD double jacobian() const { return area * (hex ? 4. / 3. : 1. + tri); }
     EHD Vec point(double x, double y) const { return a + u * x + v * y; }
@@ -57,17 +57,30 @@ struct Face {
                (!hex || 2. * fabs(q.x - .5) + fabs(q.y - .5) <= 1. + hit_eps);
     }
 };
+struct Domain {
+    double cosineRange = 1., gammaRange = pi / 6.;
+    bool mirror = true;
+    static Domain sphere() { return {2., 2. * pi, false}; }
+};
 struct Shape {
     Face f[faces];
     double n, mu, req;
+    const Face* panels = nullptr;
+    int count = faces;
+    EHD const Face& facet(int i) const { return panels ? panels[i] : f[i]; }
+    void attach(const Face* p, int n, double radius) {
+        panels = p;
+        count = n;
+        req = radius;
+    }
     // Search from a boundary point along a *single* segment. Skip the
     // starting face. The next normal points along the ray inside the ice.
     EHD int next(Vec x, Vec d, int skip, bool ice, Vec* point = nullptr) const {
         int g = -1;
         double best = 1.e20;
-        for (int j = 0; j < faces; ++j) {
+        for (int j = 0; j < count; ++j) {
             if (j == skip) continue;
-            const Face& t = f[j];
+            const Face& t = facet(j);
             const double c = dot(t.n, d);
             if ((ice ? c : -c) <= 1.e-12) continue;
             const double s = dot(t.a - x, t.n) / c;

@@ -21,12 +21,12 @@ struct Pack {
     EHD void operator()(int i) const {
 #ifdef __CUDA_ARCH__
         const Source& w = source[i];
-        const Face& f = model->f[w.face % faces];
+        const Face& f = model->facet(w.face);
         const Mask& m = mode[w.index].support;
         Packed& p = out[i];
         Vec u = f.u, v = f.v, x = f.point(m.v[0].x, m.v[0].y);
         Vec d = w.carrier;
-        if (w.face >= faces) {
+        if (w.shadow) {
             u = u - d * dot(d, u);
             v = v - d * dot(d, v);
             x = x - d * dot(d, x);

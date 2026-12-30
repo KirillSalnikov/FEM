@@ -7,10 +7,22 @@ namespace eik {
 struct PrismStats {
     Progress footprint, visible;
 };
-// Only valid with a merged pair of caps. In the first layer the
-// interior branch is the transmitted wave. Its subsequent reflections
-// stay in the particle. Transmission generates exactly one exit patch.
-struct WalkPrism {
+// A convex imported mesh and a solid hexagon have the same topology
+// of branches. The known prism topology needs only seven candidate faces.
+struct StartMesh {
+    const Shape* model;
+    const Light* lights;
+    Append dst;
+    EHD void operator()(int i) const {
+        const Light& l = lights[i / model->count];
+        const Face& f = model->panels[i % model->count];
+        if (dot(f.n, l.d) >= -1.e-12) return;
+        Mask m;
+        m.full(f.tri);
+        dst.put(i, {l.d, 0., incident(l)}, m);
+    }
+};
+template <bool imported> struct WalkPrism {
     const Shape* model;
     const Mode* front;
     double* cutoff;
@@ -19,15 +31,16 @@ struct WalkPrism {
     Append inside, exit;
     EHD void operator()(int i) const {
         const Mode& u = front[i];
-        const int from = u.panel % faces;
-        const Face& f = model->f[from];
+        const int count = imported ? model->count : faces;
+        const int from = u.panel % count;
+        const Face& f = imported ? model->panels[from] : model->f[from];
         const auto& m = u.support;
         const auto& w = u.wave;
         double area = m.area() * f.jacobian();
         Branch b[2];
         int n = split(f, w.d, model->n, b);
         if (direct)
-            for (int j = 0; j < n; ++j) raiseCutoff(cutoff + u.panel / faces, tau * b[j].F.sq());
+            for (int j = 0; j < n; ++j) raiseCutoff(cutoff + u.panel / count, tau * b[j].F.sq());
         int out = direct ? 0 : 1;
         if (out < n) {
             const auto& ray = b[out];
@@ -43,16 +56,16 @@ struct WalkPrism {
         auto& ray = b[in];
         Jones A = ray.F * w.value;
         double power = A.sq();
-        if (power == 0. || (!direct && (power < cutoff[u.panel / faces] ||
+        if (power == 0. || (!direct && (power < cutoff[u.panel / count] ||
                                         area * power * model->n * fabs(dot(ray.d, f.n)) < minFlux)))
             return;
         Wave next{ray.d, w.delay + ray.optical, A};
         Bounds bound = Bounds::of(f, m);
         int cap = next.d.z > 0. ? 0 : 12;
-        for (int k = 0; k < 7; ++k) {
-            int face = k < 6 ? 6 + k : cap;
+        for (int k = 0; k < (imported ? count : 7); ++k) {
+            int face = imported ? k : (k < 6 ? 6 + k : cap);
             if (face == from) continue;
-            const auto& g = model->f[face];
+            const auto& g = imported ? model->panels[face] : model->f[face];
             if (!intersects(g, next.d, true, bound)) continue;
             Mask target;
             target.copy_active(m);
@@ -62,8 +75,9 @@ struct WalkPrism {
         }
     }
 };
+template <bool imported = false>
 inline int prism(Device& d, const Shape* s, const Light* lights, int batch, int depth, double tau,
-                 Buffer<Mode>& rows, Transport& t, double minFlux, double minAperture) {
+                 Buffer<Mode>& rows, Transport& t, double minFlux, double minAperture, int nfaces = faces) {
     Buffer<Mode> left(d, 64 * batch), right(d, 64 * batch);
     Buffer<Mode>* front = &left;
     Buffer<Mode>* next = &right;
@@ -71,8 +85,11 @@ inline int prism(Device& d, const Shape* s, const Light* lights, int batch, int 
     threshold.clear();
     Buffer<PrismStats> stats(d, 1);
     stats.clear();
-    rows.grow(batch * 32, 0);
-    d.run(batch * faces, Start{s, lights, {rows.p, &stats.p->footprint, rows.size}});
+    rows.grow(batch * std::max(32, nfaces), 0);
+    if constexpr (imported)
+        d.run(batch * nfaces, StartMesh{s, lights, {rows.p, &stats.p->footprint, rows.size}});
+    else
+        d.run(batch * faces, Start{s, lights, {rows.p, &stats.p->footprint, rows.size}});
     auto direct = stats.one().footprint;
     // A copy of each illuminated patch starts the exit list. These
     // are the negative shadow, not additional reflected light.
@@ -86,16 +103,16 @@ inline int prism(Device& d, const Shape* s, const Light* lights, int batch, int 
         PrismStats r;
         for (;;) {
             stats.clear();
-            d.run(count, WalkPrism{s,
-                                   level ? front->p : rows.p,
-                                   threshold.p,
-                                   level == 0,
-                                   level == depth,
-                                   tau,
-                                   minFlux,
-                                   minAperture,
-                                   {next->p, &stats.p->footprint, next->size},
-                                   {rows.p + available, &stats.p->visible, rows.size - available}});
+            d.run(count, WalkPrism<imported>{s,
+                                             level ? front->p : rows.p,
+                                             threshold.p,
+                                             level == 0,
+                                             level == depth,
+                                             tau,
+                                             minFlux,
+                                             minAperture,
+                                             {next->p, &stats.p->footprint, next->size},
+                                             {rows.p + available, &stats.p->visible, rows.size - available}});
             r = stats.one();
             check_front(r.footprint.regions, r.footprint.overflow);
             check_front(r.visible.regions, r.visible.overflow);

@@ -42,10 +42,11 @@ struct Project {
     }
 };
 struct Histogram {
+    const Shape* model;
     const Mode* mode;
     int* counts;
     EHD void operator()(int i) const {
-        if (mode[i].panel >= 0) add(counts + mode[i].panel / faces);
+        if (mode[i].panel >= 0) add(counts + mode[i].panel / model->count);
     }
 };
 struct PrepareSources {
@@ -58,18 +59,18 @@ struct PrepareSources {
     EHD void operator()(int i) const {
         const Mode& m = mode[i];
         if (m.panel < 0) return;
-        int j = add(next + m.panel / faces);
-        int face = m.panel % faces;
+        int j = add(next + m.panel / model->count);
+        int face = m.panel % model->count;
         const Wave& w = m.wave;
         if (!projectedCount && !shadowPrefix) {
             dst[j] = source(*model, face, m.support, w.d, w.value, w.delay, i);
             return;
         }
-        const auto& f = model->f[face];
+        const auto& f = model->facet(face);
         bool shadow = shadowPrefix ? i < shadowPrefix : i >= projectedCount;
         double jac = f.jacobian() * (signed_area(m.support) < 0. ? -1. : 1.);
         if (shadow) jac *= -fabs(dot(w.d, f.n));
-        Source a{{}, w.d, w.delay, jac, face + (shadow ? faces : 0), i};
+        Source a{{}, w.d, w.delay, jac, face, i, shadow};
         a.current.add(shadow ? w.d : f.n, w.d, 1., w.value);
         dst[j] = a;
     }
@@ -93,7 +94,7 @@ struct Radiation {
         Jones sum{};
         for (int i = first; i < end; ++i) {
             const auto& a = sources[i];
-            sum = sum + radiate(shape->f[a.face % faces], rows[a.index].support, a, det, kH);
+            sum = sum + radiate(shape->facet(a.face), rows[a.index].support, a, det, kH);
         }
         return sum;
     }
@@ -151,7 +152,7 @@ struct FarField {
         }
         Buffer<int> cursor(d, batch);
         cursor.clear();
-        d.run(n, Histogram{rows, cursor.p});
+        d.run(n, Histogram{shape, rows, cursor.p});
         cursor.get(begin.data() + 1, batch);
         for (int i = 0; i < batch; ++i) begin[i + 1] += begin[i];
         if (begin.back() < 1 || begin.back() > n) throw std::runtime_error("invalid incidence groups");

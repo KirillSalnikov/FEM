@@ -44,7 +44,7 @@ struct Output {
             for (double angle : cfg.theta) {
                 out << ka << ',' << angle;
                 Mueller m = sums[idx];
-                if (cfg.sweep) m.isotropic_symmetry(angle);
+                if (cfg.sweep) m.isotropic_symmetry(angle, cfg.domain.mirror);
                 for (double x : m.m) {
                     double v = x * scale;
                     if (!std::isfinite(v)) throw std::runtime_error("nonfinite Mueller element");
@@ -87,14 +87,18 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
         }
         Buffer<Light> sun(d, count);
         sun.set(lights.data());
-        int n = propagate(d, s, sun.p, count, c.depth, c.tau, true, rows, stats, c.minFlux);
+        int n = c.mesh.present()
+                    ? importedTransport(c, d, s, lights, sun.p,
+                                        Level{c.depth, batch, c.minFlux, c.minAperture}, rows, stats)
+                    : propagate(d, s, sun.p, count, c.depth, c.tau, true, rows, stats, c.minFlux);
         if (c.automatic && stats.remaining)
             throw std::runtime_error(std::to_string(stats.remaining) +
                                      " patches still active at --max-depth " + std::to_string(c.depth) +
                                      ", raise the cap or set --depth explicitly");
         t.transport += ms(start);
         start = Clock::now();
-        FarField far(d, s, rows, n, count, c.projected ? stats.lastDirect : 0, c.minAperture);
+        FarField far(d, s, rows, n, count, c.projected ? stats.lastDirect : 0, c.minAperture,
+                     c.mesh.present() && c.projected);
         d.sync();
         t.prepare += ms(start);
         start = Clock::now();
@@ -108,7 +112,8 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
             const int nt = int(c.theta.size());
             for (size_t k = 0; k < c.sizes.size(); ++k)
                 avg.integrate(far, sun.p, rot, views, nt, c.sizes[k] / shape.req,
-                              c.dimensionless ? 1. : c.lambda / (2 * pi), c.mixed, reduced.p + k * nt);
+                              c.dimensionless ? 1. : c.lambda / (2 * pi), c.mixed, reduced.p + k * nt, {},
+                              c.domain.mirror);
             std::vector<Mueller> host(reduced.size);
             reduced.get(host.data(), reduced.size);
             for (size_t j = 0; j < host.size(); ++j)
@@ -153,6 +158,11 @@ int run(const Config& c) {
     if (!c.multilevel()) batch = std::min(batch, c.count);
     Output out(c);
     Buffer<Shape> body(d, 1);
+    Buffer<Face> panels(d, c.mesh.panels.size());
+    if (c.mesh.present()) {
+        panels.set(c.mesh.panels.data());
+        shape.attach(panels.p, int(c.mesh.panels.size()), c.mesh.req);
+    }
     body.set(&shape);
     Transport stats;
     Times t;
@@ -181,6 +191,18 @@ int run(const Config& c) {
         std::cout << ",\"shape\":\"scice-column\",\"height_um\":" << size.height
                   << ",\"diameter_um\":" << size.diameter;
     }
+    if (c.mesh.present()) {
+        std::cout << ",\"shape\":\"mesh\",\"faces\":" << c.mesh.polygonCount << ",\"panels\":" << shape.count
+                  << ",\"components\":" << c.mesh.components << ",\"convex\":" << int(c.mesh.convex)
+                  << ",\"host_fallback_batches\":" << stats.fallbackBatches
+                  << ",\"unit_um\":" << c.sizes.front() * c.lambda / (2. * pi * shape.req)
+                  << ",\"mesh_transport\":\""
+                  << (!d.cpu && c.projected ? (stats.fallbackBatches ? "cuda+cpu" : "cuda") : "cpu") << "\"";
+    }
+    if (c.sweep)
+        std::cout << ",\"cosine_range\":" << c.domain.cosineRange
+                  << ",\"gamma_range_deg\":" << c.domain.gammaRange * 180. / pi
+                  << ",\"mirror\":" << int(c.domain.mirror);
     if (shape.n == 1.) std::cout << ",\"transparent\":true";
     if (c.sweep)
         std::cout << ",\"seed\":" << c.seed;
@@ -188,8 +210,9 @@ int run(const Config& c) {
         std::cout << ",\"beta_deg\":" << c.beta << ",\"gamma_deg\":" << c.gamma;
     std::cout << ",\"auto_depth\":" << int(c.automatic) << ",\"depth_cap\":" << c.depth
               << ",\"diffraction\":\"" << (c.projected ? "projected" : "surface")
-              << "\",\"dimensionless\":" << int(c.dimensionless) << ",\"index\":" << c.n << ",\"mu\":" << c.mu
-              << ",\"D_over_H\":" << c.diameter << ",\"wavelength_um\":" << c.lambda << ",\"ka\":[";
+              << "\",\"dimensionless\":" << int(c.dimensionless) << ",\"index\":" << c.n;
+    if (!c.mesh.present()) std::cout << ",\"mu\":" << c.mu << ",\"D_over_H\":" << c.diameter;
+    std::cout << ",\"wavelength_um\":" << c.lambda << ",\"ka\":[";
     for (size_t k = 0; k < c.sizes.size(); ++k) std::cout << (k ? "," : "") << c.sizes[k];
     std::cout << "],\"precision\":\"" << (c.mixed ? "mixed" : "double") << "\",\"min_flux\":" << c.minFlux
               << ",\"min_aperture\":" << c.minAperture << ",\"cutoff\":" << c.tau

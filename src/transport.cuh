@@ -348,7 +348,7 @@ struct Chain {
 };
 struct Transport {
     long long modes = 0, tir = 0, remaining = 0;
-    int depth = 0, resident = 0, parallel = 0, lastDirect = 0;
+    int depth = 0, resident = 0, parallel = 0, lastDirect = 0, fallbackBatches = 0;
 };
 inline void check_front(int count, int overflow) {
     if (overflow) throw std::runtime_error("facet patch exceeds vertex capacity");

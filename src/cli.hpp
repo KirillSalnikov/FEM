@@ -1,5 +1,5 @@
 #pragma once
-#include "model.hpp"
+#include "mesh.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -17,6 +17,9 @@ inline constexpr const char* usage = R"(FEM | coherent diffraction by a solid or
       --wavelength-um 0.532 --beta 53.1 --gamma 13.7 --output results/column
 
 Shape and material
+  --obj FILE              closed, oriented polygonal OBJ surface
+  --particle-file FILE     MBS polygon file. Geometry is checked independently
+  --symmetry auto|none     average over a verified domain or the entire sphere
   --scice-column           solid column from ka and wavelength (one size)
   --caps auto|split|whole  tessellate or merge planar hexagonal ends
   --particle 1 H D         solid column, diameter across opposite vertices
@@ -108,6 +111,9 @@ struct Config {
     int maxSamples = 131072, lowDepth = 4;
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
+    Mesh mesh;
+    Domain domain;
+    bool useSymmetry = true;
     bool three = false, mbsLattice = false, prismFocus = false;
     bool extendedLattice = false, individual = false, mirrorControl = false;
     int midDepth = -1;
@@ -172,7 +178,8 @@ struct Config {
              grid = false, uniform = false;
         double height = 0., start = 0., stop = 180.;
         int points = 181;
-        std::string filename;
+        std::string filename, meshFile;
+        bool obj = false;
         for (int i = 1; i < argc; ++i) {
             const std::string k = argv[i];
             auto next = [&]() -> std::string {
@@ -183,6 +190,15 @@ struct Config {
             if (k == "--help" || k == "-h") {
                 std::cout << usage;
                 std::exit(0);
+            } else if (k == "--obj" || k == "--particle-file") {
+                if (!meshFile.empty()) throw std::invalid_argument("specify one mesh");
+                obj = k == "--obj";
+                meshFile = next();
+                if (meshFile.empty()) throw std::invalid_argument("empty mesh path");
+            } else if (k == "--symmetry") {
+                auto v = next();
+                if (v != "auto" && v != "none") throw std::invalid_argument("expected auto or none symmetry");
+                useSymmetry = v == "auto";
             } else if (k == "--scice-column" || k == "--sciice-column") {
                 scice = true;
             } else if (k == "--caps") {
@@ -350,6 +366,17 @@ struct Config {
             else
                 throw std::invalid_argument("unknown option " + k + ", try --help");
         }
+        if (!meshFile.empty()) {
+            if (particle || ratio || scice || caps != "auto")
+                throw std::invalid_argument("choose just one mesh or built-in shape");
+            mesh = Mesh::load(meshFile, obj);
+            domain = mesh.domain();
+            mu = 0.;
+            diameter = 1.;
+            height = mesh.length;
+            if (!explicitModel) projected = true;
+        }
+        if (!useSymmetry) domain = Domain::sphere();
         if (scice) {
             if (particle || ratio || sizes.size() != 1 || !(sizes.front() > 0.) || !(lambda > 0.))
                 throw std::invalid_argument("--scice-column requires one positive --ka and no other shape");
@@ -360,7 +387,7 @@ struct Config {
         if (caps != "auto" && caps != "whole" && caps != "split")
             throw std::invalid_argument("expected auto, whole or split caps");
         if (caps == "whole" && mu != 0.) throw std::invalid_argument("whole caps require a solid column");
-        wholeCaps = mu == 0. && (caps == "whole" || (caps == "auto" && (scice || fast)));
+        wholeCaps = !mesh.present() && mu == 0. && (caps == "whole" || (caps == "auto" && (scice || fast)));
         if (autoSetting && !adaptive)
             throw std::invalid_argument("--rtol, --max-orientations and --allocation require --fullauto");
         if (mlSetting && !multilevel())
@@ -372,6 +399,10 @@ struct Config {
                 throw std::invalid_argument("the plan already specifies theta and phi counts");
             if (!powerOfTwo(maxSamples) || !(target > 0. && target < 1.))
                 throw std::invalid_argument("expected dyadic sample cap and 0 < rtol < 1");
+            if ((mesh.present() || !useSymmetry) &&
+                (mirrorControl || (sampling != "auto" && sampling != "uniform")))
+                throw std::invalid_argument(
+                    "file geometries and --symmetry none require uniform orientation sampling");
             if (sampling != "auto" && sampling != "uniform" && sampling != "hollow" && sampling != "prism")
                 throw std::invalid_argument("expected auto, uniform, hollow or prism sampling");
             sweep = true;
@@ -395,8 +426,9 @@ struct Config {
                     "mirror control requires a solid prism with projected diffraction");
             if (sampling == "prism" && mu != 0.)
                 throw std::invalid_argument("prism sampling requires a solid column");
-            prismFocus = sampling == "prism" || (sampling == "auto" && (scice || fast) && mu == 0.);
-            focus = sampling == "hollow" || (sampling == "auto" && mu > 0.);
+            prismFocus = !mesh.present() && useSymmetry &&
+                         (sampling == "prism" || (sampling == "auto" && (scice || fast) && mu == 0.));
+            focus = useSymmetry && (sampling == "hollow" || (sampling == "auto" && mu > 0.));
         }
         if (!explicitCutoff && sweep) tau = 1.e-7;
         if (!cpu && threads) throw std::invalid_argument("--threads requires --backend cpu");
@@ -410,8 +442,10 @@ struct Config {
         if (beta < 0. || beta > 180.) throw std::invalid_argument("beta must be in [0,180]");
         gamma = fmod(gamma, 360.);
         phi = fmod(phi, 360.);
-        const auto shape = Shape(n, diameter, mu);
-        if (sizes.empty()) sizes.push_back(particle ? 2. * pi * shape.req * height / lambda : 200.);
+        auto shape = Shape(n, diameter, mu);
+        if (mesh.present()) shape.attach(mesh.panels.data(), int(mesh.panels.size()), mesh.req);
+        if (sizes.empty())
+            sizes.push_back(particle || mesh.present() ? 2. * pi * shape.req * height / lambda : 200.);
         std::set<double> seen;
         for (double ka : sizes) {
             double h = (ka / shape.req) * lambda / (2. * pi);
@@ -423,8 +457,9 @@ struct Config {
         if (cpu && precision == "mixed") throw std::invalid_argument("mixed precision requires CUDA");
         double kmax = *std::max_element(sizes.begin(), sizes.end()) / shape.req;
         double kmin = *std::min_element(sizes.begin(), sizes.end()) / shape.req;
-        mixed = !cpu && (precision == "mixed" || (precision == "auto" && sweep && kmin >= 64. &&
-                                                  kmax * sqrt(1. + diameter * diameter) <= 2048.));
+        mixed = !cpu && (precision == "mixed" ||
+                         (precision == "auto" && sweep && kmin >= 64. &&
+                          kmax * (mesh.present() ? sqrt(3.) : sqrt(1. + diameter * diameter)) <= 2048.));
         if (fast) {
             if (!projected || !sweep) throw std::invalid_argument("--fast requires a projected average");
             if (!fluxSet) minFlux = 1.e-7;
@@ -499,10 +534,10 @@ class Sequence {
     Pose operator()(int i) const {
         double phi = c.phi * pi / 180.;
         if (!c.sweep) return {Light(c.beta * pi / 180., c.gamma * pi / 180.), phi};
-        // D6h: uniform cos(beta), gamma in one 30-degree sector.
+        // Uniform cos(beta) and azimuth over the verified integration domain.
         // Independent azimuth coordinate supplies the third rotation.
-        double beta = acos((i + .5) / c.count);
-        double gamma = fmod(shift1 + i * .618033988749894848, 1.) * pi / 6.;
+        double beta = acos(1. - c.domain.cosineRange * (1. - (i + .5) / c.count));
+        double gamma = fmod(shift1 + i * .618033988749894848, 1.) * c.domain.gammaRange;
         phi += 2. * pi * fmod(shift2 + i * .414213562373095049, 1.);
         return {Light(beta, gamma), phi};
     }

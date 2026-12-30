@@ -60,12 +60,14 @@ class Lattice {
     // vector (-792,-5,1) of the original rule for larger budgets.
     uint32_t g2, g3;
     Proposal x, y;
+    Domain domain;
 
   public:
-    Lattice(uint32_t seed, double s, int phi, bool hollow, bool mbs, bool extended = false)
+    Lattice(uint32_t seed, double s, int phi, bool hollow, bool mbs, bool extended = false,
+            Domain domain = {})
         : focused(hollow), g2(mbs ? 96202023u : (extended ? 18290377u : 5833u)),
           g3(mbs ? 235359721u : (extended ? 44397829u : 29957u)), x{s, {.6475, .0199}, {.8056, .1422}},
-          y{3 * s, {.5326, .0535}, {.7438, .2525}} {
+          y{3 * s, {.5326, .0535}, {.7438, .2525}}, domain(domain) {
         for (int i = 0; i < shifts; ++i) {
             std::mt19937 rnd(initialShift[i] + seed);
             for (auto& q : offset[i]) q = rnd();
@@ -101,7 +103,7 @@ class Lattice {
             weight = 1. / (px * py);
         }
         double t = 2. * pi * (w * 0x1p-32);
-        l = Light(acos(1 - u), v * pi / 6);
+        l = Light(acos(1 - u * domain.cosineRange), v * domain.gammaRange);
         a = {cos(t), sin(t), weight, rep};
     }
 };
@@ -151,13 +153,13 @@ inline Precision estimate(const Replicas& data) {
 struct Record {
     std::map<int, Replicas> prefix[3];
     int count(int level) const { return prefix[level].empty() ? 0 : prefix[level].rbegin()->first; }
-    void append(int level, int n, const Mueller* batch, int stride, double theta) {
+    void append(int level, int n, const Mueller* batch, int stride, double theta, bool mirror = true) {
         const int old = count(level);
         auto& next = prefix[level][n];
         if (old) next = prefix[level].at(old);
         for (int k = 0; k < shifts; ++k) {
             Mueller m = batch[k * stride];
-            m.isotropic_symmetry(theta);
+            m.isotropic_symmetry(theta, mirror);
             for (int j = 0; j < 16; ++j) next[k].m[j] += m.m[j];
         }
     }

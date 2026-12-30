@@ -1,0 +1,303 @@
+#pragma once
+#include "model.hpp"
+#include <array>
+#include <climits>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace eik {
+// File coordinates are translated to the centre of their bounding box,
+// then normalized by its longest side. The projected shadow is referenced
+// to this origin. This choice is independent of triangulation and ordering.
+struct Mesh {
+    using Polygon = std::vector<int>;
+    using Key = std::array<long long, 3>;
+    std::vector<Face> panels;
+    double length = 0., req = 0.;
+    int components = 0, order = 1, polygonCount = 0;
+    bool convex = true, horizontal = false, vertical = false;
+    bool present() const { return !panels.empty(); }
+    Domain domain() const {
+        return {horizontal ? 1. : 2., (vertical ? pi : 2. * pi) / order, horizontal || vertical};
+    }
+
+  private:
+    std::vector<Vec> vertices;
+    std::vector<Polygon> polygons;
+    std::map<Key, int> ids;
+    static Key quantize(Vec v) {
+        return {std::llround(v.x * 1.e10), std::llround(v.y * 1.e10), std::llround(v.z * 1.e10)};
+    }
+    static void require(bool valid, const std::string& msg) {
+        if (!valid) throw std::invalid_argument("mesh: " + msg);
+    }
+    static Vec point(std::istringstream& in) {
+        Vec v{};
+        require(bool(in >> v.x >> v.y >> v.z) && std::isfinite(v.x) && std::isfinite(v.y) &&
+                    std::isfinite(v.z),
+                "expected three finite coordinates");
+        return v;
+    }
+    static Polygon sorted(Polygon p) {
+        std::sort(p.begin(), p.end());
+        return p;
+    }
+    void parse(const std::filesystem::path& path, bool obj) {
+        std::ifstream in(path);
+        require(bool(in), "cannot open " + path.string());
+        std::string line, tag;
+        int header = 0;
+        Polygon part;
+        auto finish = [&]() {
+            if (part.empty()) return;
+            polygons.push_back(std::move(part));
+            part.clear();
+        };
+        while (std::getline(in, line)) {
+            line = line.substr(0, line.find('#'));
+            std::istringstream row(line);
+            if (!(row >> tag)) {
+                if (!obj) finish();
+                continue;
+            }
+            if (obj) {
+                if (tag == "v") {
+                    vertices.push_back(point(row));
+                    continue;
+                }
+                if (tag == "vt" || tag == "vn" || tag == "o" || tag == "g" || tag == "s" || tag == "mtllib" ||
+                    tag == "usemtl")
+                    continue;
+                require(tag == "f", "expected polygonal OBJ vertices and faces");
+                while (row >> tag) {
+                    const auto token = tag.substr(0, tag.find('/'));
+                    size_t end = 0;
+                    long long id = std::stoll(token, &end);
+                    require(end == token.size() && id && id >= -static_cast<long long>(vertices.size()) &&
+                                id <= static_cast<long long>(vertices.size()),
+                            "invalid OBJ vertex index");
+                    part.push_back(int(id < 0 ? static_cast<long long>(vertices.size()) + id : id - 1));
+                }
+                require(part.size() >= 3, "expected at least three indices");
+                finish();
+            } else {
+                // Read the three MBS headers but infer convexity, connectivity
+                // and symmetry from the actual surface below.
+                std::istringstream values(line);
+                if (header < 3) {
+                    double x = 0., y = 0.;
+                    require(bool(values >> x) && std::isfinite(x), "invalid .particle header");
+                    if (header < 2) require(x == 0. || x == 1., "invalid geometry flag");
+                    if (header == 2 || (header == 1 && x == 1.))
+                        require(bool(values >> y) && std::isfinite(y), "incomplete .particle header");
+                    ++header;
+                    continue;
+                }
+                part.push_back(int(vertices.size()));
+                vertices.push_back(point(values));
+                require(!(values >> tag), "extra .particle coordinate");
+            }
+        }
+        finish();
+        require(!in.bad() && polygons.size() >= 4 && vertices.size() >= 4, "no closed polyhedron");
+        require(vertices.size() < size_t(INT_MAX), "too many vertices");
+    }
+    void normalize() {
+        std::vector<bool> used(vertices.size(), false);
+        Vec a = vertices.at(polygons.front().front()), b = a;
+        for (auto& p : polygons)
+            for (int id : p) {
+                auto v = vertices[id];
+                used[id] = true;
+                a = {std::min(a.x, v.x), std::min(a.y, v.y), std::min(a.z, v.z)};
+                b = {std::max(b.x, v.x), std::max(b.y, v.y), std::max(b.z, v.z)};
+            }
+        length = std::max({b.x - a.x, b.y - a.y, b.z - a.z});
+        require(length > 0. && std::isfinite(length) && std::isfinite(1. / length),
+                "degenerate bounding box");
+        Vec o = a + (b - a) * .5;
+        std::vector<int> index(vertices.size());
+        std::vector<Vec> unique;
+        for (size_t i = 0; i < vertices.size(); i++)
+            if (used[i]) {
+                Vec v = (vertices[i] - o) * (1. / length);
+                auto it = ids.emplace(quantize(v), int(unique.size()));
+                index[i] = it.first->second;
+                if (it.second) unique.push_back(v);
+            }
+        vertices.swap(unique);
+        for (auto& p : polygons) {
+            for (int& i : p) i = index[i];
+            if (p.size() > 1 && p.back() == p.front()) p.pop_back();
+            require(p.size() >= 3 && std::set<int>(p.begin(), p.end()).size() == p.size(),
+                    "repeated or missing polygon vertices");
+        }
+    }
+    // A disconnected closed component has its own winding. Correcting a
+    // whole component and checking both uses of every edge avoids relying
+    // on a normal or an aggregate flag supplied by a file.
+    void orient() {
+        using Pair = std::pair<int, int>;
+        std::map<Pair, std::vector<Pair>> edges;
+        for (size_t i = 0; i < polygons.size(); ++i) {
+            const auto& p = polygons[i];
+            int a = p.back();
+            for (int b : p) {
+                edges[std::minmax(a, b)].push_back({int(i), int(a < b)});
+                a = b;
+            }
+        }
+        std::vector<std::vector<Pair>> link(polygons.size());
+        for (const auto& item : edges) {
+            const auto& e = item.second;
+            require(e.size() == 2, "each edge must have exactly two incident polygons");
+            auto [i, a] = e[0];
+            auto [j, b] = e[1];
+            link[i].push_back({j, a == b});
+            link[j].push_back({i, a == b});
+        }
+        std::vector<int> flip(polygons.size(), -1);
+        double volume6 = 0.;
+        for (int root = 0; root < int(polygons.size()); ++root) {
+            if (flip[root] >= 0) continue;
+            ++components;
+            std::vector<int> group = {root};
+            flip[root] = 0;
+            double vol = 0.;
+            for (size_t k = 0; k < group.size(); k++) {
+                int i = group[k];
+                for (auto [j, w] : link[i]) {
+                    if (flip[j] < 0) {
+                        flip[j] = flip[i] ^ w;
+                        group.push_back(j);
+                    } else
+                        require(flip[j] == (flip[i] ^ w), "inconsistent winding around an edge");
+                }
+                auto& p = polygons[i];
+                if (flip[i]) std::reverse(p.begin(), p.end());
+                for (size_t m = 2; m < p.size(); m++)
+                    vol += dot(vertices[p[0]], cross(vertices[p[m - 1]], vertices[p[m]]));
+            }
+            require(fabs(vol) > 1.e-15, "vanishing component volume");
+            if (vol < 0.)
+                for (int i : group) std::reverse(polygons[i].begin(), polygons[i].end());
+            volume6 += fabs(vol);
+        }
+        req = cbrt(volume6 / (8. * pi));
+    }
+    // Check geometry and polygon incidence, not the file header. A missed
+    // symmetry only increases the integration domain. Reject approximate
+    // matches to avoid erasing small chiral features at large ka.
+    template <class Transform> bool invariant(Transform map, const std::set<Polygon>& signatures) const {
+        std::vector<int> index;
+        std::vector<bool> used(vertices.size(), false);
+        for (auto v : vertices) {
+            auto it = ids.find(quantize(map(v)));
+            if (it == ids.end() || used[it->second]) return false;
+            used[it->second] = true;
+            index.push_back(it->second);
+        }
+        for (auto f : polygons) {
+            for (int& i : f) i = index[i];
+            if (!signatures.count(sorted(f))) return false;
+        }
+        return true;
+    }
+    void detect() {
+        std::set<Polygon> signatures;
+        for (auto& p : polygons) signatures.insert(sorted(p));
+        horizontal = invariant([](Vec v) { return Vec{v.x, v.y, -v.z}; }, signatures);
+        vertical = invariant([](Vec v) { return Vec{v.x, -v.y, v.z}; }, signatures);
+        for (int k = std::min(int(vertices.size()), 64); k >= 2; --k) {
+            double c = cos(2. * pi / k), s = sin(2. * pi / k);
+            if (invariant([&](Vec v) { return Vec{c * v.x - s * v.y, s * v.x + c * v.y, v.z}; },
+                          signatures)) {
+                order = k;
+                break;
+            }
+        }
+    }
+    void panel(Vec a, Vec b, Vec c, bool tri) {
+        Face f{};
+        f.a = a;
+        f.u = b - a;
+        f.v = c - a;
+        Vec cr = cross(f.u, f.v);
+        require(norm2(cr) > 1.e-28, "vanishing panel area");
+        f.n = unit(cr);
+        f.dualU = cross(f.v, cr) * (1. / norm2(cr));
+        f.dualV = cross(cr, f.u) * (1. / norm2(cr));
+        f.tri = tri;
+        f.area = sqrt(norm2(cr)) * (tri ? .5 : 1.);
+        f.hull = true;
+        for (Vec x : vertices)
+            if (dot(x - f.a, f.n) > 2.e-10) {
+                f.hull = convex = false;
+                break;
+            }
+        panels.push_back(f);
+    }
+    void splitFace(const Polygon& poly) {
+        std::vector<Vec> p;
+        for (int i : poly) p.push_back(vertices[i]);
+        Vec n{};
+        for (size_t i = 1; i + 1 < p.size(); i++) n = n + cross(p[i] - p[0], p[i + 1] - p[0]);
+        require(norm2(n) > 1.e-28, "zero-area polygon");
+        n = unit(n);
+        for (auto v : p) require(fabs(dot(v - p[0], n)) < 5.e-8, "nonplanar polygon");
+        if (p.size() == 4 && norm2(p[0] + p[2] - p[1] - p[3]) < 1.e-23) {
+            panel(p[0], p[1], p[3], false);
+            return;
+        }
+        // Ear clipping also handles nonconvex planar OBJ faces. A reentrant
+        // solid is sent through the occlusion-aware path after subdivision.
+        auto side = [&](Vec a, Vec b, Vec q) { return dot(cross(b - a, q - a), n); };
+        while (p.size() > 3) {
+            bool found = false;
+            for (size_t i = 0; i < p.size(); ++i) {
+                size_t l = (i + p.size() - 1) % p.size(), r = (i + 1) % p.size();
+                if (side(p[l], p[i], p[r]) <= 1.e-14) continue;
+                bool free = true;
+                for (size_t j = 0; j < p.size(); j++)
+                    if (j != i && j != l && j != r) {
+                        if (side(p[l], p[i], p[j]) >= -1.e-14 && side(p[i], p[r], p[j]) >= -1.e-14 &&
+                            side(p[r], p[l], p[j]) >= -1.e-14) {
+                            free = false;
+                            break;
+                        }
+                    }
+                if (!free) continue;
+                panel(p[l], p[i], p[r], true);
+                p.erase(p.begin() + i);
+                found = true;
+                break;
+            }
+            require(found, "cannot triangulate a degenerate or self-intersecting face");
+        }
+        require(side(p[0], p[1], p[2]) > 1.e-14, "invalid winding or self-intersection");
+        panel(p[0], p[1], p[2], true);
+    }
+
+  public:
+    static Mesh load(const std::filesystem::path& path, bool obj) {
+        Mesh m;
+        m.parse(path, obj);
+        m.normalize();
+        m.orient();
+        m.detect();
+        m.convex = m.components == 1;
+        m.polygonCount = int(m.polygons.size());
+        for (const auto& p : m.polygons) m.splitFace(p);
+        require(m.panels.size() <= size_t(INT_MAX / 8192), "too many panels for the orientation batch");
+        m.vertices.clear();
+        m.polygons.clear();
+        m.ids.clear();
+        return m;
+    }
+};
+} // namespace eik

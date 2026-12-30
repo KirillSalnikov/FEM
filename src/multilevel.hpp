@@ -2,6 +2,7 @@
 #include "cli.hpp"
 #include "lattice.hpp"
 #include "prism.cuh"
+#include "occlusion.cuh"
 #include "checkpoint.hpp"
 #include <chrono>
 #include <iomanip>
@@ -27,6 +28,29 @@ inline void accumulate(Transport& total, const Transport& part, bool fine) {
     total.depth = std::max(total.depth, part.depth);
     total.resident += part.resident;
     total.parallel += part.parallel;
+    total.fallbackBatches += part.fallbackBatches;
+}
+
+// The fast convex path can discard exited rays immediately. An
+// arbitrary closed surface also needs visibility through the air.
+inline int importedTransport(const Config& c, Device& d, const Shape* s, const std::vector<Light>& lights,
+                             const Light* sun, const Level& level, Buffer<Mode>& data, Transport& stats) {
+    if (c.mesh.convex && c.projected && !d.cpu)
+        return prism<true>(d, s, sun, int(lights.size()), level.depth, c.tau, data, stats, level.flux,
+                           level.aperture, int(c.mesh.panels.size()));
+    if (c.projected && !d.cpu) {
+        Transport attempt;
+        int n = occluded(d, s, sun, int(lights.size()), int(c.mesh.panels.size()), level.depth, c.tau, data,
+                         attempt, level.flux, level.aperture);
+        if (n >= 0) {
+            accumulate(stats, attempt, true);
+            stats.lastDirect = attempt.lastDirect;
+            return n;
+        }
+        ++stats.fallbackBatches;
+    }
+    return traceMesh(c.mesh, c.n, lights, level.depth, c.tau, data, stats, c.projected, level.flux,
+                     level.aperture);
 }
 
 // Each Record contains one row of the angular diagram. Transport is
@@ -105,10 +129,11 @@ class Integrator {
             Buffer<Light> sun(d, count);
             sun.set(lights.data());
             Transport block;
-            int n = usePrism() ? prism(d, model, sun.p, count, level.depth, c.tau, data, block, level.flux,
-                                       level.aperture)
-                               : propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block,
-                                           level.flux);
+            int n = c.mesh.present() ? importedTransport(c, d, model, lights, sun.p, level, data, block)
+                    : usePrism() ? prism(d, model, sun.p, count, level.depth, c.tau, data, block, level.flux,
+                                         level.aperture)
+                                 : propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block,
+                                             level.flux);
             if (fine && c.automatic && block.remaining)
                 throw std::runtime_error("unresolved transport at --max-depth, raise it or specify --depth");
             accumulate(stats, block, fine);
@@ -116,7 +141,7 @@ class Integrator {
             times.transport += ms(start);
             start = Clock::now();
             FarField far(d, model, data, n, count, c.projected ? block.lastDirect : 0, level.aperture,
-                         usePrism());
+                         usePrism() || (c.mesh.present() && c.projected));
             d.sync();
             times.prepare += ms(start);
             start = Clock::now();
@@ -127,14 +152,16 @@ class Integrator {
                 // averaged analytically after the coherent sum.
                 bool pole = nt == 1 && (c.theta[ids.front()] == 0. || c.theta[ids.front()] == 180.);
                 DeviceAverage avg(d, pole ? 1 : c.azimuths);
-                avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, sums.p, azimuth);
+                avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, sums.p, azimuth,
+                              c.domain.mirror);
             }
 #endif
             times.diffraction += ms(start);
         }
         std::vector<Mueller> result(sums.size);
         sums.get(result.data(), sums.size);
-        for (int j = 0; j < nt; ++j) rows[ids[j]].append(id, end, result.data() + j, nt, c.theta[ids[j]]);
+        for (int j = 0; j < nt; ++j)
+            rows[ids[j]].append(id, end, result.data() + j, nt, c.theta[ids[j]], c.domain.mirror);
     }
     void fill(int id, const std::vector<Counts>& target) {
         // Use the smallest fine prefix first so that every subsequent
@@ -295,12 +322,19 @@ class Integrator {
         : c(cfg), d(dev), model(s), stats(t), times(tm), kH(c.sizes[0] / shape.req),
           units(c.dimensionless ? 1. : c.lambda / (2 * pi)),
           lattice(c.seed, 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus, c.mbsLattice,
-                  c.extendedLattice),
+                  c.extendedLattice, c.domain),
           azimuth{c.prismFocus ? kH : 0., c.diameter, c.n}, rows(c.theta.size()), data(d),
           levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(4096, 32 * batch), c.coarseFlux,
                   c.coarseAperture},
                  {c.midDepth, c.batch || d.cpu ? batch : std::min(1024, 8 * batch), c.midFlux, c.midAperture},
                  {c.depth, c.batch || d.cpu ? batch : 2 * batch, c.minFlux, c.minAperture}} {
+        if (c.mesh.present() && !c.batch) {
+            // Limit the number of uncommitted CPU fragments. Convex GPU
+            // transport has no reflected branches in the exterior medium.
+            int cap = c.projected && !d.cpu ? std::max(32, 8192 / int(c.mesh.panels.size())) : 32;
+            for (auto& level : levels)
+                level.batch = d.cpu ? std::min(16, omp_get_max_threads()) : std::min(level.batch, cap);
+        }
         // Deep, narrow prisms leave very few active footprints in the tail.
         // Let independent incidences fill the device on these sparse layers.
         // Avoid this policy for cavities, which have many more live branches.
