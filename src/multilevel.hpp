@@ -1,0 +1,312 @@
+#pragma once
+#include "cli.hpp"
+#include "lattice.hpp"
+#include <chrono>
+#include <iomanip>
+#include <omp.h>
+
+namespace eik {
+using Clock = std::chrono::steady_clock;
+inline double ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+struct Times {
+    double transport = 0., prepare = 0., diffraction = 0.;
+};
+
+struct Level {
+    int depth, batch;
+    double flux, aperture;
+};
+inline void accumulate(Transport& total, const Transport& part, bool fine) {
+    total.modes += part.modes;
+    total.tir += part.tir;
+    if (fine) total.remaining += part.remaining;
+    total.depth = std::max(total.depth, part.depth);
+    total.resident += part.resident;
+    total.parallel += part.parallel;
+}
+
+// Each Record contains one row of the angular diagram. Transport is
+// independent of theta, so a batch of incidences serves all active rows.
+class Integrator {
+    const Config& c;
+    Device& d;
+    const Shape* model;
+    Transport& stats;
+    Times& times;
+    double kH, units;
+    Lattice lattice;
+    std::vector<Record> rows;
+    Buffer<Mode> data;
+
+    // Host reference for small plans. Keep the angles and normalization
+    // identical, using FP64 for both the aperture and the coherent sum.
+    void integrateHost(const FarField& far, const std::vector<int>& ids, const std::vector<Light>& sun,
+                       const std::vector<Rotation>& rot, Mueller* sums) const {
+        int nt = int(ids.size());
+        Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
+#pragma omp parallel for schedule(dynamic)
+        for (int j = 0; j < nt; ++j) {
+            double theta = c.theta[ids[j]] * pi / 180.;
+            const int count = (c.theta[ids[j]] == 0. || c.theta[ids[j]] == 180.) ? 1 : c.azimuths;
+            for (size_t i = 0; i < sun.size(); ++i) {
+                const auto& r = rot[i];
+                auto& dest = sums[r.replica * nt + j];
+                for (int p = 0; p < count; ++p) {
+                    Detector det = Detector::make(sun[i], theta, atan2(r.s, r.c) + 2 * pi * p / count);
+                    Jones a = job.integrate(far.begin[i], far.begin[i + 1], det);
+                    auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
+                    for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * r.weight / count;
+                }
+            }
+        }
+    }
+
+    void extend(int id, int first, int end, const std::vector<int>& ids) {
+        const Level& level = levels[id];
+        const bool fine = id == 2;
+        int nt = int(ids.size());
+        Buffer<Mueller> sums(d, nt * shifts);
+        sums.clear();
+#ifdef __CUDACC__
+        std::vector<View> views;
+        for (int j = 0; j < nt; ++j) views.push_back(View::at(c.theta[ids[j]], j));
+#endif
+        // Replica is the fastest index, including at a batch boundary.
+        for (int begin = first * shifts; begin < end * shifts; begin += level.batch) {
+            auto start = Clock::now();
+            const int count = std::min(level.batch, end * shifts - begin);
+            std::vector<Light> lights(count, Light(0., 0.));
+            std::vector<Rotation> rot(count);
+#pragma omp parallel for if (!d.cpu && count >= 256) num_threads(8)
+            for (int j = 0; j < count; ++j)
+                lattice.sample(lights[j], rot[j], (begin + j) / shifts, (begin + j) % shifts);
+            Buffer<Light> sun(d, count);
+            sun.set(lights.data());
+            Transport block;
+            int n = propagate(d, model, sun.p, count, level.depth, c.tau, true, data, block, level.flux);
+            if (fine && c.automatic && block.remaining)
+                throw std::runtime_error("unresolved transport at --max-depth, raise it or specify --depth");
+            accumulate(stats, block, fine);
+            traced += count;
+            times.transport += ms(start);
+            start = Clock::now();
+            FarField far(d, model, data, n, count, c.projected ? block.lastDirect : 0, level.aperture);
+            d.sync();
+            times.prepare += ms(start);
+            start = Clock::now();
+            if (d.cpu) integrateHost(far, ids, lights, rot, sums.p);
+#ifdef __CUDACC__
+            else {
+                DeviceAverage avg(d, c.azimuths);
+                avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, sums.p);
+            }
+#endif
+            times.diffraction += ms(start);
+        }
+        std::vector<Mueller> result(sums.size);
+        sums.get(result.data(), sums.size);
+        for (int j = 0; j < nt; ++j) rows[ids[j]].append(id, end, result.data() + j, nt, c.theta[ids[j]]);
+    }
+    void fill(int id, const std::vector<Counts>& target) {
+        // Use the smallest fine prefix first so that every subsequent
+        // subtraction has a matching prefix on the cheaper level.
+        for (;;) {
+            int first = INT_MAX, smallest = INT_MAX;
+            std::vector<int> active;
+            for (size_t j = 0; j < rows.size(); ++j) {
+                int n = rows[j].count(id);
+                if (n >= target[j].at(id)) continue;
+                if (n < first) {
+                    first = n;
+                    active.clear();
+                    smallest = INT_MAX;
+                }
+                if (n == first) {
+                    active.push_back(int(j));
+                    smallest = std::min(smallest, target[j].fine);
+                }
+            }
+            if (active.empty()) break;
+            extend(id, first, first ? first * 2 : smallest, active);
+        }
+    }
+    // A correction can have either sign and may almost vanish. Scale
+    // deviations of each level by the same final intensity as the result.
+    double variation(const Record& row, int level, const Precision& e) const {
+        const auto z = row.term(level);
+        const auto& m = e.mean.m;
+        if (!(m[0] > 0.)) return 1.;
+        double spread = 0.;
+        for (int j = 0; j < 16; ++j) {
+            double avg = 0., avgI = 0.;
+            for (const auto& x : z) {
+                avg += x.m[j] / shifts;
+                avgI += x.m[0] / shifts;
+            }
+            double a = 0., b = 0.;
+            for (const auto& x : z) {
+                double d = x.m[j] - avg;
+                double r = d - (m[j] / m[0]) * (x.m[0] - avgI);
+                a += d * d;
+                b += r * r;
+            }
+            spread = std::max({spread, a, b});
+        }
+        return 2.3646242516 * sqrt(spread / (shifts * (shifts - 1.))) / m[0];
+    }
+    int refine(const std::vector<Precision>& err, std::vector<bool>& active,
+               std::vector<Counts>& target) const {
+        // Repeated tests can stop on a lucky group of shifts. Require a
+        // reserve while many rows remain. Neighbours can only request
+        // MORE samples. The actual Mueller matrices are never smoothed.
+        int pending = int(std::count(active.begin(), active.end(), true));
+        const double reserve = pending <= 5 ? .93 : (pending <= 20 ? .85 : .60);
+        bool grow[3] = {};
+        int next = 0;
+        for (int j = 0; j < int(rows.size()); ++j)
+            if (active[j]) {
+                double local[5];
+                for (int q = 0; q < 5; ++q)
+                    local[q] = err[std::clamp(j + q - 2, 0, int(rows.size()) - 1)].error();
+                std::sort(local, local + 5);
+                if (std::max(err[j].error(), local[2]) <= reserve * c.target || maxima[2] >= c.maxSamples) {
+                    active[j] = false;
+                    continue;
+                }
+                ++next;
+                const int paired = c.three ? 1 : 2;
+                if (maxima[0] < std::min(c.maxSamples, 16384)) {
+                    grow[0] = grow[paired] = true;
+                    continue;
+                }
+                double a = variation(rows[j], 0, err[j]);
+                double b = variation(rows[j], paired, err[j]);
+                double h = c.three ? variation(rows[j], 2, err[j]) : 0.;
+                if (c.three && h >= std::max(a, b) && h > 0.45 * c.target) {
+                    grow[2] = true;
+                } else {
+                    grow[0] |= a >= .55 * b;
+                    grow[paired] |= b >= .55 * a || maxima[0] >= c.maxSamples;
+                    if (c.three && maxima[1] >= c.maxSamples) grow[2] = true;
+                }
+            }
+        if (!next) return 0;
+        // Move the still active rows in lockstep. A hemisphere of new
+        // incidence directions is transported only once at each level.
+        auto extendCount = [&](int i) { return std::min(c.maxSamples, maxima[i] * (1 + int(grow[i]))); };
+        Counts counts;
+        counts.fine = extendCount(2);
+        if (c.three) counts.middle = std::max(counts.fine, extendCount(1));
+        counts.coarse = std::max({extendCount(0), counts.middle, counts.fine});
+        for (size_t j = 0; j < rows.size(); ++j)
+            if (active[j]) target[j] = counts;
+        return next;
+    }
+    std::ofstream file(const char* suffix) const {
+        auto path = c.output.parent_path() / (c.output.stem().string() + suffix);
+        std::ofstream stream;
+        stream.exceptions(std::ios_base::badbit | std::ios_base::failbit);
+        stream.open(path);
+        stream << std::setprecision(17);
+        return stream;
+    }
+
+  public:
+    Level levels[3];
+    long long traced = 0;
+    int rounds = 0, maxima[3] = {};
+    double worst = 0.;
+    Integrator(const Config& cfg, Device& dev, const Shape& shape, const Shape* s, Transport& t, Times& tm,
+               int batch)
+        : c(cfg), d(dev), model(s), stats(t), times(tm), kH(c.sizes[0] / shape.req),
+          units(c.dimensionless ? 1. : c.lambda / (2 * pi)),
+          lattice(c.seed, 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus, c.mbsLattice),
+          rows(c.theta.size()), data(d),
+          levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(1024, 8 * batch), c.coarseFlux,
+                  c.coarseAperture},
+                 {c.depth, c.batch || d.cpu ? batch : std::min(256, 2 * batch), c.midFlux, c.midAperture},
+                 {c.depth, batch, c.minFlux, c.minAperture}} {}
+    void integrate(std::vector<Mueller>& output) {
+        auto target = c.counts;
+        if (c.adaptive) {
+            const int n = std::min(1024, c.maxSamples), m = std::min(128, c.maxSamples);
+            target.assign(rows.size(), Counts{n, m, c.three ? m : 0});
+        }
+        std::vector<bool> active(rows.size(), true);
+        std::vector<Precision> err(rows.size());
+        for (;;) {
+            ++rounds;
+            for (int i = 0; i < 3; ++i)
+                if (i != 1 || c.three) fill(i, target);
+            worst = 0.;
+            for (size_t j = 0; j < rows.size(); ++j) {
+                const auto& row = rows[j];
+                err[j] = estimate(row.result());
+                output[j] = err[j].mean;
+                worst = std::max(worst, err[j].error());
+                for (int i = 0; i < 3; ++i) maxima[i] = std::max(maxima[i], row.count(i));
+            }
+            if (!c.adaptive) break;
+            int next = refine(err, active, target);
+            std::cerr << "Round " << rounds << " | max counts " << maxima[0];
+            if (c.three) std::cerr << " / " << maxima[1];
+            std::cerr << " / " << maxima[2] << " | pointwise 95% " << 100 * worst << "% | refine " << next
+                      << " rows\n";
+            if (!next) break;
+        }
+    }
+    void save() const {
+        auto plan = file("_plan.csv");
+        plan << "theta_deg,N_level0,N_level1" << (c.three ? ",N_level2" : "") << ",phi_points\n";
+        auto errors = file("_errors.csv");
+        errors << "theta_deg,scaled95,ratio95,worst_element\n";
+        std::ofstream shiftsOut;
+        if (c.saveReplicas) {
+            shiftsOut = file("_replicas.csv");
+            shiftsOut << "seed,theta_deg";
+            for (int i = 0; i < 16; ++i) shiftsOut << ",M" << i / 4 + 1 << i % 4 + 1;
+            shiftsOut << '\n';
+        }
+        for (size_t j = 0; j < rows.size(); ++j) {
+            const auto& row = rows[j];
+            auto values = row.result();
+            auto e = estimate(values);
+            plan << c.theta[j] << ',' << row.count(0) << ',';
+            if (c.three) plan << row.count(1) << ',';
+            plan << row.count(2) << ',' << c.azimuths << '\n';
+            errors << c.theta[j] << ',' << e.scaled << ',' << e.ratio << ",M" << e.worst / 4 + 1
+                   << e.worst % 4 + 1 << '\n';
+            if (c.saveReplicas)
+                for (int k = 0; k < shifts; ++k) {
+                    shiftsOut << initialShift[k] + unsigned(c.seed) << ',' << c.theta[j];
+                    for (double x : values[k].m) shiftsOut << ',' << x;
+                    shiftsOut << '\n';
+                }
+        }
+        plan.close();
+        errors.close();
+        if (c.saveReplicas) shiftsOut.close();
+    }
+    void report(std::ostream& out) const {
+        out << ",\"integration\":\"" << (c.adaptive ? "adaptive" : "plan") << "\",\"sampling\":\""
+            << (c.focus ? "hollow" : "uniform") << "\",\"shifts\":" << shifts
+            << ",\"low_depth\":" << c.lowDepth << ",\"coarse_flux\":" << c.coarseFlux
+            << ",\"coarse_aperture\":" << c.coarseAperture << ",\"low_batch\":" << levels[0].batch
+            << ",\"max_low_count\":" << maxima[0] << ",\"max_fine_count\":" << maxima[2]
+            << ",\"traced\":" << traced << ",\"rounds\":" << rounds << ",\"pointwise95\":";
+        if (std::isfinite(worst))
+            out << worst;
+        else
+            out << "null";
+        out << ",\"lattice\":\"" << (c.mbsLattice ? "mbs" : "balanced")
+            << "\",\"levels\":" << (c.three ? 3 : 2);
+        if (c.three)
+            out << ",\"mid_flux\":" << c.midFlux << ",\"mid_aperture\":" << c.midAperture
+                << ",\"max_middle_count\":" << maxima[1] << ",\"middle_batch\":" << levels[1].batch;
+        if (c.adaptive)
+            out << ",\"rtol\":" << c.target << ",\"converged\":" << (worst <= c.target ? "true" : "false");
+    }
+};
+} // namespace eik

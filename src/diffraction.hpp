@@ -135,7 +135,7 @@ struct Mueller {
             m[10] = sign * m[5];
         }
     }
-    static Mueller from(Jones a) {
+    EHD static Mueller from(Jones a) {
         double p = a.a.sq(), q = a.b.sq(), r = a.c.sq(), s = a.d.sq();
         Z x = a.a * a.b.conj(), y = a.c * a.d.conj();
         Z z = a.a * a.c.conj(), w = a.b * a.d.conj();

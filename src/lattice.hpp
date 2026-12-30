@@ -1,0 +1,172 @@
+#pragma once
+#include "average.cuh"
+#include <array>
+#include <cstdint>
+#include <map>
+#include <random>
+#include <vector>
+
+namespace eik {
+constexpr int shifts = 8;
+// With --lattice mbs --sampling hollow --seed 0, these offsets
+// reproduce the rank1-v1 proposal of MBS-fast. No fields are imported.
+inline constexpr uint32_t initialShift[shifts] = {11, 23, 37, 53, 71, 89, 107, 131};
+struct Peak {
+    double center, width, base, norm;
+    Peak(double c, double w) : center(c), width(w), base(primitive(0)), norm(1. / (primitive(1) - base)) {}
+    double primitive(double x) const {
+        double d = x - center;
+        return d / sqrt(width * width + d * d);
+    }
+    double cdf(double x) const { return (primitive(x) - base) * norm; }
+    double pdf(double x) const {
+        double d = x - center;
+        double q = width * width + d * d;
+        return width * width * norm / (q * sqrt(q));
+    }
+};
+// The uniform part keeps the density positive outside the two focused
+// regions. Return the density at the inverse CDF, not the CDF itself.
+struct Proposal {
+    double s;
+    Peak spot, band;
+    double density(double x) const {
+        double d = 1 + s - x;
+        return s * (1 + s) / (d * d);
+    }
+    double invert(double& t, double edge, double mass, double tail) const {
+        double lo = 0., hi = 1., base = 1. - edge - mass - tail;
+        for (int i = 0; i < 50; ++i) {
+            double x = .5 * (lo + hi);
+            double f = x * (base + edge * s / (1 + s - x)) + mass * spot.cdf(x) + tail * band.cdf(x);
+            if (f < t)
+                lo = x;
+            else
+                hi = x;
+        }
+        t = .5 * (lo + hi);
+        return base + edge * density(t) + mass * spot.pdf(t) + tail * band.pdf(t);
+    }
+};
+class Lattice {
+    uint32_t offset[shifts][3];
+    int bits = 0;
+    bool focused;
+    // The balanced generating vector was selected using the shortest
+    // dual vectors of dyadic rules, before comparing the optical output.
+    uint32_t g2, g3;
+    Proposal x, y;
+
+  public:
+    Lattice(uint32_t seed, double s, int phi, bool hollow, bool mbs)
+        : focused(hollow), g2(mbs ? 96202023u : 5833u), g3(mbs ? 235359721u : 29957u),
+          x{s, {.6475, .0199}, {.8056, .1422}}, y{3 * s, {.5326, .0535}, {.7438, .2525}} {
+        for (int i = 0; i < shifts; ++i) {
+            std::mt19937 rnd(initialShift[i] + seed);
+            for (auto& q : offset[i]) q = rnd();
+        }
+        while ((1 << bits) < phi) ++bits;
+    }
+    void sample(Light& l, Rotation& a, unsigned i, int rep) const {
+        // Bit-reversed indices make every dyadic prefix a shifted lattice.
+        uint32_t j = 0;
+        for (uint32_t mask = 0x80000000u; i; i >>= 1, mask >>= 1)
+            if (i & 1u) j |= mask;
+        double u = uint32_t(offset[rep][0] + j) * 0x1p-32;
+        double v = uint32_t(offset[rep][1] + g2 * j) * 0x1p-32;
+        uint32_t w = offset[rep][2] + g3 * j;
+        if (bits) w = (w >> bits) | (w << (32 - bits));
+        double weight = 1.;
+        if (focused) {
+            double px = x.invert(u, .045, .07, .15);
+            double py = y.invert(v, (.015 + .03 * x.density(u)) / px, .07 * x.spot.pdf(u) / px,
+                                 .15 * x.band.pdf(u) / px);
+            weight = 1. / (px * py);
+        }
+        double t = 2. * pi * (w * 0x1p-32);
+        l = Light(acos(1 - u), v * pi / 6);
+        a = {cos(t), sin(t), weight, rep};
+    }
+};
+using Replicas = std::array<Mueller, shifts>;
+struct Precision {
+    // All quantities are ratios, not percentages. "scaled" divides
+    // elementwise half widths by the mean M11. "ratio" also propagates
+    // the uncertainty of the denominator in the normalized elements.
+    Mueller mean{};
+    double scaled = 0., ratio = 0.;
+    int worst = 0;
+    double error() const { return std::max(scaled, ratio); }
+};
+inline Precision estimate(const Replicas& data) {
+    Precision e;
+    for (const auto& z : data)
+        for (int j = 0; j < 16; ++j) {
+            if (!std::isfinite(z.m[j])) throw std::runtime_error("nonfinite replica");
+            e.mean.m[j] += z.m[j] / shifts;
+        }
+    const auto& m = e.mean.m;
+    if (!(m[0] > 0.) || !std::isfinite(m[0])) {
+        e.scaled = std::numeric_limits<double>::infinity();
+        return e;
+    }
+    // Student t(.975,7) for 8 independent shifts. This is a pointwise
+    // statistical diagnostic, not a simultaneous or deterministic bound.
+    const double factor = 2.3646242516 / (sqrt(shifts * (shifts - 1.)) * m[0]);
+    for (int j = 0; j < 16; ++j) {
+        double var = 0, relative = 0;
+        for (const auto& z : data) {
+            double a = z.m[j] - m[j], b = a - m[j] / m[0] * (z.m[0] - m[0]);
+            var += a * a;
+            relative += b * b;
+        }
+        const double s = factor * sqrt(var), r = factor * sqrt(relative);
+        if (std::max(s, r) > e.error()) e.worst = j;
+        e.scaled = std::max(e.scaled, s);
+        e.ratio = std::max(e.ratio, r);
+    }
+    return e;
+}
+// Keep running sums only at powers of two. At most three evaluations
+// are needed: a shallow approximation, optionally a screened deep one,
+// and finally the requested deep model. Each difference uses identical
+// light directions, scattering planes, and importance weights.
+struct Record {
+    std::map<int, Replicas> prefix[3];
+    int count(int level) const { return prefix[level].empty() ? 0 : prefix[level].rbegin()->first; }
+    void append(int level, int n, const Mueller* batch, int stride, double theta) {
+        const int old = count(level);
+        auto& next = prefix[level][n];
+        if (old) next = prefix[level].at(old);
+        for (int k = 0; k < shifts; ++k) {
+            Mueller m = batch[k * stride];
+            m.isotropic_symmetry(theta);
+            for (int j = 0; j < 16; ++j) next[k].m[j] += m.m[j];
+        }
+    }
+    Replicas term(int level) const {
+        int n = count(level);
+        const auto& positive = prefix[level].at(n);
+        const Replicas* negative = nullptr;
+        if (level) {
+            int lower = (level == 2 && !count(1)) ? 0 : level - 1;
+            negative = &prefix[lower].at(n);
+        }
+        Replicas out{};
+        for (int k = 0; k < shifts; ++k)
+            for (int j = 0; j < 16; ++j)
+                out[k].m[j] = (positive[k].m[j] - (negative ? (*negative)[k].m[j] : 0.)) / n;
+        return out;
+    }
+    Replicas result() const {
+        auto out = term(0);
+        for (int level = 1; level < 3; ++level)
+            if (count(level)) {
+                auto correction = term(level);
+                for (int k = 0; k < shifts; ++k)
+                    for (int j = 0; j < 16; ++j) out[k].m[j] += correction[k].m[j];
+            }
+        return out;
+    }
+};
+} // namespace eik

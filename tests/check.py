@@ -71,12 +71,55 @@ def slab(binary, method):
     require(worst < 1e-9, "round-trip phase or Fresnel coefficient")
 
 
+def lattice(cpu, gpu=None):
+    """Fixed budget, convergence guard, replay, and device reduction."""
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        path = root / "rule.csv"
+        header = "theta_deg,N_level0,N_level1,phi_points"
+        path.write_text(header + "\n0,4,2,4\n65,8,2,4\n180,4,4,4\n")
+        opts = ["--orientation-plan", path, "--ka", 23, "--depth", 5,
+                "--lattice", "mbs", "--seed", 0]
+        meta, a, _ = run(cpu, *opts, "--batch", 1)
+        require(meta["max_low_count"] == 8 and meta["traced"] == (8+4)*8, "prefix reuse")
+        meta, b, _ = run(cpu, *opts, "--batch", 13)
+        require(compare(a, b) < 1e-11, "two-level replay depends on batch")
+        path.write_text(header.replace("phi_points", "N_level2,phi_points") +
+                        "\n0,4,2,1,4\n65,8,4,2,4\n180,4,2,2,4\n")
+        meta, a, _ = run(cpu, *opts, "--fast", "--batch", 5)
+        require(meta["levels"] == 3 and meta["traced"] == (8+4+2)*8, "three-level replay")
+        if gpu:
+            for precision, tol in [("double", 2e-8), ("mixed", .0003)]:
+                _, b, _ = run(gpu, *opts, "--fast", "--precision", precision, "--batch", 11)
+                require(compare(a, b) < tol, "lattice CPU/CUDA " + precision)
+        for bad in ["0,6,2,4", "0,4,8,4", "0,4,2,3", "0,4,2,4\n0,8,2,4", "0,,8,4"]:
+            path.write_text(header + "\n" + bad + "\n")
+            run(cpu, *opts, fail=True)
+
+        # A failed statistical target must not look like a successful run.
+        out = root / "limit.csv"
+        cmd = [cpu, "--ka", "12", "--fullauto", "--fast", "--rtol", "1e-12",
+               "--max-orientations", "16", "--depth", "4", "--theta-points", "3",
+               "--phi-points", "4", "--save-replicas", "--output", str(out)]
+        limit = subprocess.run(cmd, capture_output=True, text=True)
+        require(limit.returncode == 3 and not json.loads(limit.stdout)["converged"], "sample cap")
+        require(len(table(root / "limit_replicas.csv")) == 3*8, "replica count")
+        _, b, _ = run(cpu, "--ka", 12, "--depth", 4, "--fast",
+                      "--orientation-plan", root / "limit_plan.csv", "--batch", 11)
+        require(compare(table(out), b) < 1e-11, "saved plan did not replay")
+        _, zero, _ = run(cpu, "--fullauto", "--index", 1)
+        require(not any(x for row in zero for x in row[2:]), "transparent medium")
+
+
 def main():
     cpu = sys.argv[1]
     for binary in sys.argv[1:]:
         for method in ["surface", "projected"]:
             slab(binary, method)
-    for args in [("--max-depth", 1), ("--mu", 1), ("--ri", 1.3, .01),
+    for args in [("--fullauto", "--orientations", 4), ("--fullauto", "--max-orientations", 15),
+                 ("--fullauto", "--rtol", 0.), ("--fullauto", "--ka-list", "7,8"),
+                 ("--rtol", .01), ("--precision", "float"), ("--fullauto", "--phi-points", 3),
+                 ("--max-depth", 1), ("--mu", 1), ("--ri", 1.3, .01),
                  ("--ka-list", "1,1"), ("--phi-points", 2, "--jones"),
                  ("--orientations", 2, "--beta", 30), ("--diffraction", "unknown"),
                  ("--particle", 2, 1, .7), ("--theta-range", 180, 90)]:
@@ -127,6 +170,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    lattice(*sys.argv[1:])
     print("CLI checks passed")
 
 

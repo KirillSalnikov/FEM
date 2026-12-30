@@ -178,6 +178,19 @@ struct Silhouette {
         }
     }
 };
+// A shared edge has zero area. Its endpoint signs can change under fused
+// arithmetic. A spurious split changes the partition of an entire footprint,
+// hence also which pieces survive a per-patch throughput threshold.
+EHD int shadowClass(const Mask& m, Line h) {
+    double eps = 2.e-12 * (fabs(h.a) + fabs(h.b) + fabs(h.c));
+    bool pos = false, neg = false;
+    for (int i = 0; i < m.n; ++i) {
+        const double r = h(m.v[i]);
+        pos |= r > eps;
+        neg |= r < -eps;
+    }
+    return neg ? (pos ? 2 : 1) : 0;
+}
 // Difference of convex masks. Do not cut a mask into pieces if a single
 // separating line suffices. Emitted masks are disjoint up to boundaries.
 template <class Sink> EHD void subtract(Mask& m, const Silhouette& shadow, Sink& emit) {
@@ -186,13 +199,13 @@ template <class Sink> EHD void subtract(Mask& m, const Silhouette& shadow, Sink&
         return;
     }
     for (int i = 0; i < shadow.n; ++i)
-        if (m.classify(shadow.h[i]) == 1) {
+        if (shadowClass(m, shadow.h[i]) == 1) {
             emit(m);
             return;
         }
     for (int i = 0; i < shadow.n && m.good(); ++i) {
         auto h = shadow.h[i];
-        int cls = m.classify(h);
+        int cls = shadowClass(m, h);
         if (cls == 0) continue;
         if (cls == 1) {
             emit(m);
@@ -211,6 +224,17 @@ template <class Sink> struct SecondCut {
     Sink& emit;
     EHD void operator()(Mask& m) { subtract(m, silhouette, emit); }
 };
+// The vertical side coordinate v runs from the top rim to the bottom
+// rim. A straight segment attains its largest (smallest) z at one of
+// the two ends. A pit whose apex is beyond that extremum cannot shadow
+// the transfer. Testing the whole source patch is conservative.
+EHD bool reachesPit(const Mask& side, double depth, bool top) {
+    for (int k = 0; k < side.n; ++k) {
+        double y = side.v[k].y;
+        if ((top ? y : 1. - y) <= .5 * depth + 1.e-10) return true;
+    }
+    return false;
+}
 // Segment visibility. An endpoint on a pit face excludes an obstruction
 // by that same convex pit. A side endpoint is an extreme point of the
 // line segment in the outer prism. With one pit endpoint the opposite
@@ -235,6 +259,8 @@ EHD void visible(const Shape& s, const Mask& src, int i, int j, Vec d, bool ice,
     if (m.area() <= 1.e-17) return;
     bool top = ice && s.mu > 0. && a != 0 && b != 0 && (a != 2 || d.z > 0.) && (b != 2 || d.z < 0.);
     bool bottom = ice && s.mu > 0. && a != 2 && b != 2 && (a != 0 || d.z < 0.) && (b != 0 || d.z > 0.);
+    if (top && (d.z > 0. ? b : a) == 1) top = reachesPit(d.z > 0. ? m : src, s.mu, true);
+    if (bottom && (d.z < 0. ? b : a) == 1) bottom = reachesPit(d.z < 0. ? m : src, s.mu, false);
     if (!top && !bottom) {
         emit(m);
         return;

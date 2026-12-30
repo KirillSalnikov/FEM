@@ -35,6 +35,24 @@ Illumination and detectors (all angles in degrees)
   --theta-points N         equally spaced including endpoints (181)
   --theta-grid-file PATH   alternatively read increasing theta values from text
 
+Isotropic orientation integration (one size, default projected, depth 24)
+  --fullauto               adapt sample counts for each requested theta
+  --rtol R                 pointwise statistical target (0.01 means 1 percent)
+  --max-orientations N     limit per shift, power of two (131072)
+  --orientation-plan CSV   fixed counts per angle, e.g. a previous _plan.csv
+  --lattice balanced|mbs    rank-1 rule, balanced by default
+  --sampling auto|uniform|hollow   importance density (auto)
+  --low-depth N            depth of the coupled control (4)
+  --coarse-flux F          flux threshold for the control
+  --coarse-aperture A      projected aperture threshold for the control
+  --mid-flux F             intermediate flux threshold (1e-5, three levels)
+  --mid-aperture A         intermediate aperture threshold (2e-5)
+  --seed N                 offset for the eight lattice shifts (373)
+  --save-replicas          also write the eight independent estimates
+  --phi-points P           power of two (64, or from the plan)
+  A plan fixes the grid. It does not certify the target. An adaptive run
+  reaching its sample cap without converging writes diagnostics and exits 3.
+
 Transport and output
   --diffraction surface    equivalent currents on physical facets (default)
   --diffraction projected  escaping waves plus the projected shadow
@@ -43,6 +61,11 @@ Transport and output
   --depth auto             continue until no patches survive (default)
   --max-depth N            fail if auto still has patches at this level (2048)
   --depth N                explicitly truncate at level N, also --max-reflections N
+  --precision auto|double|mixed   CUDA aperture arithmetic (auto)
+  --min-flux F             reject transfers below integrated flux F (default 0)
+  --min-aperture A         omit weak projected apertures (default 0)
+  --fast                   screened projected average, plus a third control
+                           in --fullauto (1e-7 flux, 5e-6 aperture at the end)
   --backend cpu|cuda       CPU binary defaults to cpu, CUDA binary to cuda
   --batch N                maximum number of simultaneous incidences
   --threads N              CPU diffraction workers (default OpenMP settings)
@@ -66,8 +89,59 @@ inline int integer(const std::string& arg, int lo, int hi) {
                                     std::to_string(hi) + ", got " + arg);
     return int(x);
 }
+struct Counts {
+    int coarse = 0, fine = 0, middle = 0;
+    int at(int level) const { return level == 0 ? coarse : level == 1 ? middle : fine; }
+};
+inline bool powerOfTwo(int n) {
+    return n > 0 && (n & (n - 1)) == 0;
+}
 struct Config {
+    bool adaptive = false, saveReplicas = false, focus = false;
+    int maxSamples = 131072, lowDepth = 4;
+    double target = .01, coarseFlux = 0., coarseAperture = 0.;
+    std::string plan;
+    bool three = false, mbsLattice = false;
+    double midFlux = 1.e-5, midAperture = 2.e-5;
+    std::vector<Counts> counts;
+    bool multilevel() const { return adaptive || !plan.empty(); }
+    void readPlan() {
+        std::ifstream in(plan);
+        std::string line;
+        if (!std::getline(in, line)) throw std::invalid_argument("cannot read orientation plan: " + plan);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        three = line == "theta_deg,N_level0,N_level1,N_level2,phi_points";
+        if (!three && line != "theta_deg,N_level0,N_level1,phi_points")
+            throw std::invalid_argument("expected columns theta_deg,N_level0,N_level1[,N_level2],phi_points");
+        while (std::getline(in, line)) {
+            if (std::count(line.begin(), line.end(), ',') != (three ? 4 : 3))
+                throw std::invalid_argument("wrong field count in orientation plan");
+            std::replace(line.begin(), line.end(), ',', ' ');
+            std::istringstream row(line);
+            std::string t, a, b, h, p, more;
+            if (!(row >> t >> a) || (three && !(row >> h)) || !(row >> b >> p) || row >> more)
+                throw std::invalid_argument("invalid orientation plan row");
+            const int mid = three ? integer(h, 1, 1048576) : 0;
+            double x = number(t);
+            const int n = integer(a, 1, 1048576), m = integer(b, 1, 1048576), k = integer(p, 1, 65536);
+            if (x < 0. || x > 180. || (!theta.empty() && x <= theta.back()) || theta.size() >= 8192)
+                throw std::invalid_argument(
+                    "expected at most 8192 strictly increasing theta angles in [0,180]");
+            if (!powerOfTwo(n) || !powerOfTwo(m) || m > n || !powerOfTwo(k) ||
+                (three && (!powerOfTwo(mid) || mid > n || mid < m)) || (!theta.empty() && azimuths != k))
+                throw std::invalid_argument(
+                    "expected decreasing or equal dyadic counts and constant dyadic phi");
+            theta.push_back(x);
+            counts.push_back({n, m, mid});
+            azimuths = k;
+        }
+        if (in.bad() || theta.empty()) throw std::invalid_argument("empty or unreadable orientation plan");
+    }
+
     double diameter = .7, mu = .8, n = 1.3116, lambda = .532, tau = 1.e-10;
+    double minFlux = 0., minAperture = 0.;
+    std::string precision = "auto";
+    bool fast = false, mixed = false;
     double beta = 53.1, gamma = 13.7, phi = 0.;
     std::vector<double> sizes, theta;
     int threads = 0, count = 1, batch = 0, seed = 373, azimuths = 1, depth = 2048;
@@ -79,6 +153,10 @@ struct Config {
 #endif
     std::filesystem::path output = "mueller.csv";
     explicit Config(int argc, char** argv) {
+        bool explicitModel = false, explicitDepth = false, phiSet = false, controlFlux = false,
+             controlArea = false, autoSetting = false, mlSetting = false, azimuthSet = false;
+        std::string sampling = "auto";
+        bool fluxSet = false, apertureSet = false, midSet = false;
         bool explicitCutoff = false, fixed = false, ratio = false, particle = false, cap = false,
              grid = false, uniform = false;
         double height = 0., start = 0., stop = 180.;
@@ -138,11 +216,13 @@ struct Config {
                 count = integer(next(), 1, 1000000);
             } else if (k == "--seed")
                 seed = integer(next(), 0, 2147483647);
-            else if (k == "--phi")
+            else if (k == "--phi") {
+                azimuthSet = true;
                 phi = real();
-            else if (k == "--phi-points")
+            } else if (k == "--phi-points") {
+                phiSet = true;
                 azimuths = integer(next(), 1, 65536);
-            else if (k == "--theta-range") {
+            } else if (k == "--theta-range") {
                 uniform = true;
                 start = real();
                 stop = real();
@@ -156,6 +236,7 @@ struct Config {
                 auto v = next();
                 if (v != "surface" && v != "projected")
                     throw std::invalid_argument("diffraction must be surface or projected");
+                explicitModel = true;
                 projected = v == "projected";
             } else if (k == "--dimensionless")
                 dimensionless = true;
@@ -164,6 +245,7 @@ struct Config {
                 explicitCutoff = true;
             } else if (k == "--depth" || k == "--max-reflections") {
                 auto v = next();
+                explicitDepth = true;
                 automatic = v == "auto" && k == "--depth";
                 if (!automatic) depth = integer(v, 0, 8192);
             } else if (k == "--max-depth") {
@@ -173,12 +255,59 @@ struct Config {
                 threads = integer(next(), 1, 1024);
             else if (k == "--batch")
                 batch = integer(next(), 1, 4096);
+            else if (k == "--precision")
+                precision = next();
+            else if (k == "--min-flux") {
+                minFlux = real();
+                fluxSet = true;
+            } else if (k == "--min-aperture") {
+                minAperture = real();
+                apertureSet = true;
+            } else if (k == "--fast")
+                fast = true;
             else if (k == "--cpu")
                 cpu = true;
             else if (k == "--fullauto")
-                throw std::invalid_argument(
-                    "FullAuto is not implemented. Use --orientations N to prescribe a fixed sample count.");
-            else if (k == "--backend") {
+                adaptive = true;
+            else if (k == "--rtol") {
+                autoSetting = true;
+                target = real();
+            } else if (k == "--max-orientations") {
+                autoSetting = true;
+                maxSamples = integer(next(), 16, 1048576);
+            } else if (k == "--orientation-plan") {
+                plan = next();
+                if (plan.empty()) throw std::invalid_argument("empty orientation plan path");
+            } else if (k == "--lattice") {
+                mlSetting = true;
+                auto rule = next();
+                if (rule != "balanced" && rule != "mbs")
+                    throw std::invalid_argument("expected balanced or mbs lattice");
+                mbsLattice = rule == "mbs";
+            } else if (k == "--sampling") {
+                mlSetting = true;
+                sampling = next();
+            } else if (k == "--low-depth") {
+                mlSetting = true;
+                lowDepth = integer(next(), 0, 8192);
+            } else if (k == "--coarse-flux") {
+                mlSetting = true;
+                controlFlux = true;
+                coarseFlux = real();
+            } else if (k == "--coarse-aperture") {
+                mlSetting = true;
+                controlArea = true;
+                coarseAperture = real();
+            } else if (k == "--mid-flux") {
+                midSet = true;
+                midFlux = real();
+            } else if (k == "--mid-aperture") {
+                midSet = true;
+                midAperture = real();
+            } else if (k == "--save-replicas") {
+                mlSetting = true;
+                saveReplicas = true;
+            } else if (k == "--backend") {
                 auto b = next();
                 if (b != "cuda" && b != "cpu") throw std::invalid_argument("backend must be cuda or cpu");
                 cpu = b == "cpu";
@@ -188,6 +317,37 @@ struct Config {
                 jones = true;
             else
                 throw std::invalid_argument("unknown option " + k + ", try --help");
+        }
+        if (autoSetting && !adaptive)
+            throw std::invalid_argument("--rtol and --max-orientations require --fullauto");
+        if (mlSetting && !multilevel())
+            throw std::invalid_argument("use --fullauto or --orientation-plan with the selected settings");
+        if (multilevel()) {
+            if (sweep || fixed || azimuthSet || (adaptive && !plan.empty()))
+                throw std::invalid_argument("choose just one orientation mode");
+            if (!plan.empty() && (grid || uniform || phiSet))
+                throw std::invalid_argument("the plan already specifies theta and phi counts");
+            if (!powerOfTwo(maxSamples) || !(target > 0. && target < 1.))
+                throw std::invalid_argument("expected dyadic sample cap and 0 < rtol < 1");
+            if (sampling != "auto" && sampling != "uniform" && sampling != "hollow")
+                throw std::invalid_argument("expected auto, uniform or hollow sampling");
+            sweep = true;
+            if (!explicitModel) projected = true;
+            if (!explicitDepth && !cap) {
+                automatic = false;
+                depth = 24;
+            }
+            if (depth < lowDepth) throw std::invalid_argument("low depth exceeds final depth");
+            if (!phiSet) azimuths = 64;
+            if (!powerOfTwo(azimuths))
+                throw std::invalid_argument("lattice requires a power of two for --phi-points");
+            three = fast && adaptive;
+            if (!controlFlux) coarseFlux = fast ? 8.e-4 : 0.;
+            if (!controlArea) coarseAperture = fast ? 8.e-4 : 0.;
+            if (coarseFlux < 0. || coarseAperture < 0. || !std::isfinite(coarseAperture * coarseAperture) ||
+                (!projected && coarseAperture != 0.))
+                throw std::invalid_argument("invalid control thresholds for diffraction model");
+            focus = sampling == "hollow" || (sampling == "auto" && mu > 0.);
         }
         if (!explicitCutoff && sweep) tau = 1.e-7;
         if (!cpu && threads) throw std::invalid_argument("--threads requires --backend cpu");
@@ -209,7 +369,26 @@ struct Config {
             if (!(h > 0.) || !std::isfinite(h) || !std::isfinite(ka / shape.req) || !seen.insert(ka).second)
                 throw std::invalid_argument("sizes must be distinct, positive and finite");
         }
-        if (grid) {
+        if (precision != "auto" && precision != "mixed" && precision != "double")
+            throw std::invalid_argument("expected auto, double or mixed precision");
+        if (cpu && precision == "mixed") throw std::invalid_argument("mixed precision requires CUDA");
+        double kmax = *std::max_element(sizes.begin(), sizes.end()) / shape.req;
+        double kmin = *std::min_element(sizes.begin(), sizes.end()) / shape.req;
+        mixed = !cpu && (precision == "mixed" || (precision == "auto" && sweep && kmin >= 64. &&
+                                                  kmax * sqrt(1. + diameter * diameter) <= 2048.));
+        if (fast) {
+            if (!projected || !sweep) throw std::invalid_argument("--fast requires a projected average");
+            if (!fluxSet) minFlux = 1.e-7;
+            if (!apertureSet) minAperture = 5.e-6;
+        }
+        if (minFlux < 0. || minAperture < 0. || !std::isfinite(minAperture * minAperture))
+            throw std::invalid_argument("invalid screening threshold");
+        if (!projected && minAperture != 0.)
+            throw std::invalid_argument("--min-aperture requires --diffraction projected");
+        if (multilevel() && sizes.size() != 1) throw std::invalid_argument("pass one size per lattice run");
+        if (!plan.empty())
+            readPlan();
+        else if (grid) {
             if (uniform) throw std::invalid_argument("choose a theta file or a uniform grid");
             std::ifstream in(filename);
             if (!in) throw std::invalid_argument("cannot read " + filename);
@@ -230,6 +409,13 @@ struct Config {
                 for (int i = 0; i < points; ++i)
                     theta.push_back(i == points - 1 ? stop : start + (stop - start) * i / (points - 1));
         }
+        if (!three && midSet)
+            throw std::invalid_argument("middle level requires --fast --fullauto or a three-level plan");
+        if (three && (midFlux < 0. || midAperture < 0. || !std::isfinite(midAperture * midAperture) ||
+                      (!projected && midAperture > 0.)))
+            throw std::invalid_argument("invalid middle thresholds");
+        if (multilevel() && theta.size() > 8192)
+            throw std::invalid_argument("split the lattice run into fewer theta angles");
         if (output.empty()) throw std::invalid_argument("empty output path");
         if (output.extension() != ".csv") output /= "mueller.csv";
     }

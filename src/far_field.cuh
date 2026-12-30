@@ -12,6 +12,7 @@ struct Project {
     Mode* rows;
     int count, direct;
     int* overflow;
+    double minAperture;
     EHD void operator()(int i) const {
         Mode& r = rows[i];
         if (i < direct) rows[count + i].set(r.panel, r.wave, r.support);
@@ -31,6 +32,13 @@ struct Project {
             return;
         }
         r.wave = {b[k].d, r.wave.delay + b[k].optical, b[k].F * r.wave.value};
+        // Area times the Frobenius norm of the equivalent J,K currents.
+        // This only culls escaping waves. Never cull the negative shadow.
+        if (minAperture > 0.) {
+            const double area = r.support.area() * f.area * (1. + f.tri);
+            const double c = dot(f.n, r.wave.d);
+            if (area * area * r.wave.value.sq() * (1. + c * c) < minAperture * minAperture) r.panel = -1;
+        }
     }
 };
 struct Histogram {
@@ -68,6 +76,9 @@ struct PrepareSources {
 struct Tile {
     int first, end, pose;
 };
+} // namespace eik
+#include "mixed.cuh"
+namespace eik {
 struct Radiation {
     const Shape* shape;
     const Mode* rows;
@@ -120,7 +131,12 @@ struct FarField {
     Buffer<Tile> tiles;
     Buffer<Detector> det;
     Buffer<Jones> result;
-    FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount)
+#ifdef __CUDACC__
+    Buffer<Packed> pack{d};
+    double packedK = 0.;
+#endif
+    FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount,
+             double minAperture = 0.)
         : d(dev), shape(s), rows(data.p), begin(batch + 1), src(dev), tiles(dev), det(dev), result(dev) {
         int physical = n;
         if (shadowCount) {
@@ -128,7 +144,7 @@ struct FarField {
             rows = data.p;
             Buffer<int> errors(d, 1);
             errors.clear();
-            d.run(n, Project{s, data.p, n, shadowCount, errors.p});
+            d.run(n, Project{s, data.p, n, shadowCount, errors.p, minAperture});
             if (errors.one()) throw std::runtime_error("projected patch exceeds vertex capacity");
             n += shadowCount;
         }
@@ -151,7 +167,29 @@ struct FarField {
             tiles.set(jobs.data());
         }
     }
-    void evaluate(const std::vector<Detector>& obs, int width, double kH, std::vector<Jones>& values) {
+    void launch(int width, double kH, bool mixed) {
+        const int stride = (width + 31) / 32 * 32;
+        if (tiles.size > INT_MAX / stride)
+            throw std::runtime_error("too many detector tiles, reduce --batch");
+        result.clear();
+#ifdef __CUDACC__
+        if (mixed) {
+            if (packedK != kH) {
+                pack.resize(src.size);
+                d.run(src.size, Pack{shape, rows, src.p, pack.p, kH});
+                packedK = kH;
+            }
+            d.run(tiles.size * stride, Mixed{pack.p, tiles.p, det.p, result.p, width, stride});
+            return;
+        }
+#else
+        (void)mixed;
+#endif
+        d.run(tiles.size * stride,
+              Radiation{shape, rows, src.p, tiles.p, det.p, result.p, width, stride, kH});
+    }
+    void evaluate(const std::vector<Detector>& obs, int width, double kH, std::vector<Jones>& values,
+                  bool mixed = false) {
         const int n = int(obs.size());
         values.resize(n);
         int stride = (width + 31) / 32 * 32;
@@ -166,12 +204,7 @@ struct FarField {
             det.resize(n);
             result.resize(n);
             det.set(obs.data());
-            result.clear();
-            job.detectors = det.p;
-            job.result = result.p;
-            if (tiles.size > INT_MAX / stride)
-                throw std::runtime_error("too many detector tiles, reduce --batch");
-            d.run(tiles.size * stride, job);
+            launch(width, kH, mixed);
             result.get(values.data(), n);
         }
         for (int j = 0; j < n; ++j) {

@@ -26,6 +26,9 @@ template <class F> __global__ void each(int n, F f) {
 #endif
 struct Device {
     bool cpu;
+#if defined(__CUDACC__) && CUDART_VERSION >= 11020
+    bool pool = false;
+#endif
     size_t reserved = 0, peak = 0, budget = std::numeric_limits<size_t>::max();
     explicit Device(bool host) : cpu(host) {
         if (!cpu) {
@@ -34,6 +37,20 @@ struct Device {
             size_t free, total;
             CUDA_OK(cudaMemGetInfo(&free, &total));
             budget = free * 4 / 5;
+#if CUDART_VERSION >= 11020
+            // Recycle work arrays between incidence batches. The default
+            // stream orders both allocation and use. Fall back on older GPUs.
+            int id, supported = 0;
+            CUDA_OK(cudaGetDevice(&id));
+            CUDA_OK(cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, id));
+            if (supported) {
+                cudaMemPool_t handle;
+                CUDA_OK(cudaDeviceGetDefaultMemPool(&handle, id));
+                uint64_t limit = std::min<size_t>(budget / 4, size_t(2) << 30);
+                CUDA_OK(cudaMemPoolSetAttribute(handle, cudaMemPoolAttrReleaseThreshold, &limit));
+                pool = true;
+            }
+#endif
 #else
             throw std::runtime_error("CUDA unavailable in this binary, build with make cuda");
 #endif
@@ -79,9 +96,14 @@ template <class T> struct Buffer {
     void release() {
         if (!p) return;
 #ifdef __CUDACC__
-        if (!dev.cpu)
-            cudaFree(p);
-        else
+        if (!dev.cpu) {
+#if CUDART_VERSION >= 11020
+            if (dev.pool)
+                cudaFreeAsync(p, 0);
+            else
+#endif
+                cudaFree(p);
+        } else
 #endif
             std::free(p);
         dev.reserved -= size * sizeof(T);
@@ -96,7 +118,12 @@ template <class T> struct Buffer {
         if (!n) return;
 #ifdef __CUDACC__
         if (!dev.cpu) {
-            CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)));
+#if CUDART_VERSION >= 11020
+            if (dev.pool)
+                CUDA_OK(cudaMallocAsync(reinterpret_cast<void**>(&p), n * sizeof(T), 0));
+            else
+#endif
+                CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)));
         } else
 #endif
         {

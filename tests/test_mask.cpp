@@ -8,6 +8,16 @@ static void check(bool v, const char* why) {
     if (!v) throw std::runtime_error(why);
 }
 int main() {
+    // When the shadow touches a shared edge, do not partition a finite
+    // footprint based on rounding noise at the endpoints of that edge.
+    Mask square{};
+    square.full(0);
+    for (double delta : {-2.e-15, 0., 2.e-15}) {
+        check(shadowClass(square, {1., 0., -1. + delta}) == 1, "touching outside edge");
+        check(shadowClass(square, {-1., 0., 1. + delta}) == 0, "touching inside edge");
+    }
+    check(shadowClass(square, {1., 0., -1. + 1.e-8}) == 2, "thin overlap");
+
     // A duplicated corner after a grazing projection must not define a
     // new separating line. Regression for sweep 8, pose 7, level 7.
     Mask corner{};
