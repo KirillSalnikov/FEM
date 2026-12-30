@@ -111,7 +111,7 @@ template <class T> class Fourier {
     }
     void apply(const Jones* input, int rings) {
         output.resize(cells(4LL * rings * len));
-        dispatch(d, cells(int64_t(rings) * len), PackGrid<T>{input, output.p, len});
+        if (input) dispatch(d, cells(int64_t(rings) * len), PackGrid<T>{input, output.p, len});
         if (d.cpu) {
             // The CPU reference uses a direct DFT, with no external library.
 #pragma omp parallel

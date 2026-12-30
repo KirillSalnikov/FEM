@@ -156,9 +156,9 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
               << ",\"nodal_ms\":" << t.nodal;
     std::cout << ",\"averaged\":" << int(!c.tm.buildOnly) << ",\"saved\":" << int(!c.tm.meanOnly)
               << ",\"theta_points\":" << c.theta.size() << ",\"dimensionless\":" << int(c.dimensionless)
-              << ",\"batch\":" << t.batch << ",\"build_slab\":" << t.slab << ",\"mean_slab\":" << t.meanSlab
-              << ",\"modes\":" << stats.modes << ",\"at_limit\":" << stats.remaining
-              << ",\"host_fallback_batches\":" << stats.fallbackBatches
+              << ",\"front\":" << t.front << ",\"batch\":" << t.batch << ",\"build_slab\":" << t.slab
+              << ",\"mean_slab\":" << t.meanSlab << ",\"modes\":" << stats.modes
+              << ",\"at_limit\":" << stats.remaining << ",\"host_fallback_batches\":" << stats.fallbackBatches
               << ",\"peak_buffers_MiB\":" << double(d.peak) / 1048576. << ",\"startup_ms\":" << init
               << ",\"field_ms\":" << t.field << ",\"outgoing_ms\":" << t.projectOut
               << ",\"incident_ms\":" << t.projectIn << ",\"mean_ms\":" << t.mean << ",\"save_ms\":" << t.save

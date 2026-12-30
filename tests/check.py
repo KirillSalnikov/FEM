@@ -490,6 +490,18 @@ def transition(cpu, gpu=None):
             _, a, _ = run(cpu, *args)
             _, b, _ = run(gpu, *args)
             require(compare(a, b) < 2e-7, "mesh projection")
+        # A trace may feed more than one packed FFT panel. Test a
+        # deliberately short final panel as well as an explicit batch cap.
+        args = ["--ka", 14, "--scice-column", "--depth", 5, "--tmatrix", "--mean-only",
+                "--precision", "mixed", "--lin", 72, "--lout", 32, "--theta-points", 17,
+                "--nt", 98, "--nphi", 192, "--check-lin"]
+        wide, a, _ = run(gpu, *args)
+        small, b, _ = run(gpu, *args, "--batch", 19)
+        require(small["front"] <= 19 and small["batch"] <= 19 and wide["front"] >= wide["batch"],
+                "trace and transform batch caps")
+        require(compare(a, b) < 1.e-5 and
+                abs(wide["input_projection_delta"]-small["input_projection_delta"]) < 1.e-5,
+                "packed FFT input across batch boundaries")
         # Exercise the warp sum, batched rotations and circular channels
         # on a small object where a separate double host run is inexpensive.
         for shape, lin, lout in [(["--mu", 0], 48, 24), (["--obj", "examples/tetra.obj"], 7, 12)]:

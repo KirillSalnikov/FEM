@@ -7,7 +7,7 @@
 namespace eik::tm {
 struct Timing {
     double field = 0., projectOut = 0., projectIn = 0., mean = 0., nodal = 0., save = 0.;
-    int batch = 0, slab = 0, meanSlab = 0;
+    int batch = 0, front = 0, slab = 0, meanSlab = 0;
 };
 template <class T> struct Matrix {
     Device& device;

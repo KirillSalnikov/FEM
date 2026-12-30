@@ -1,5 +1,6 @@
 #pragma once
 #include "mean.cuh"
+#include "project.cuh"
 #include <optional>
 namespace eik::tm {
 inline std::vector<Detector> observationGrid(const Rule& outgoing) {
@@ -49,6 +50,13 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     // Permute the input meridians once, outside the projection over rows.
     if (construct) basis(bi, p.rin, ti.angle, ti.weight, layout.columns.data());
     basis(bo, p.rout, to.angle, to.weight);
+
+    Buffer<Complex<T>> pw(d);
+    if (!d.cpu && (d.budget - d.reserved) / sizeof(Complex<T>) >= size_t(bo.size / 2)) {
+        pw.resize(bo.size / 2);
+        d.run(pw.size, OutWeights<T>{bo.p, m.keys.p, pw.p, rows / 2});
+        bo.release();
+    }
     int freq = std::max(construct ? p.rin : 0, direct ? p.rout : 0);
     std::vector<Complex<T>> phase(cells(int64_t(2 * freq + 1) * p.ph));
     for (int k = -freq; k <= freq; k++)
@@ -68,9 +76,32 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     int slab = int(std::min<size_t>(maxPolar, available / 2 / slabBytes));
     if (nodal) slab = std::min(slab, nodal->capacity(p.ph, p.ni, size_t(nb) * sizeof(Polar<T>)));
     if (!slab) throw std::runtime_error("insufficient memory for one T-matrix slab");
-    int batch = std::min({c.batch ? c.batch : 64, std::max(1, (1 << 20) / width), slab * p.ph});
+    bool packed = false;
+#ifdef __CUDACC__
+    packed = !d.cpu && c.mixed && std::is_same_v<T, float>;
+#endif
+    // Cap live FFT cells independently of the size of the ray queue.
+    int limit = packed && available >= (size_t(512) << 20) ? 2 : 1;
+    bool regular = packed && !c.mesh.present() && c.wholeCaps && c.projected && c.depth <= 32;
+    int nominal = regular ? 256 : 64;
+    int batch = std::min({c.batch ? c.batch : nominal, std::max(1, (limit << 20) / width), slab * p.ph});
     batch = std::min({batch, INT_MAX / rows, INT_MAX / 4 / width});
     if (!batch) throw std::runtime_error("too many detector points per incidence");
+    // Make the last field panel of a full slab the same size whenever
+    // possible, to avoid rebuilding an FFT plan for just a few rings.
+    if (!c.batch && packed) {
+        for (int x = batch; x >= batch / 2 + 1; --x)
+            if ((slab * p.ph) % x == 0) {
+                batch = x;
+                break;
+            }
+    }
+    // For shallow solid prisms many small detector batches can reuse
+    // the same wavefront queue. Keep an explicit --batch as a hard cap.
+    int front = batch;
+    if (regular && !c.batch && available >= (size_t(1024) << 20))
+        front = std::min(slab * p.ph, 512 / batch * batch);
+    times.front = front;
     times.batch = batch;
     times.slab = slab;
     Fourier<T> transform(d, 2 * p.no);
@@ -80,9 +111,9 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     times.projectOut += ms(start);
     for (int base = 0; base < p.ni; base += slab) {
         int nr = std::min(p.ni - base, slab), poses = nr * p.ph;
-        for (int pos = 0; pos < poses; pos += batch) {
+        for (int pos = 0; pos < poses; pos += front) {
             start = Clock::now();
-            int n = std::min(batch, poses - pos);
+            int n = std::min(front, poses - pos);
             std::vector<Light> l;
             l.reserve(n);
             for (int j = pos; j < pos + n; ++j) {
@@ -98,27 +129,62 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
             accumulate(stats, trace, true);
             FarField far(d, model, data, k, n, c.projected ? trace.lastDirect : 0, c.minAperture,
                          c.projected && (c.mesh.present() || c.wholeCaps), sun.p, int(c.mesh.screen.size()));
-            far.result.resize(n * width);
-            if (d.cpu) {
-                Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
-#pragma omp parallel for schedule(dynamic, 32)
-                for (int j = 0; j < n * width; ++j) {
-                    int q = j / width;
-                    far.result.p[j] = job.integrate(far.begin[q], far.begin[q + 1], grid.p[j % width]);
-                }
-            } else {
-                far.det.resize(n * width);
-                dispatch(d, n * width, RepeatGrid{grid.p, far.det.p, width});
-                far.launch(width, kH, c.mixed);
-                d.sync();
+
+            Buffer<int> offsets(d);
+#ifdef __CUDACC__
+            if (packed) {
+                far.preparePacked(kH);
+                offsets.resize(n + 1);
+                offsets.set(far.begin.data());
             }
-            times.field += ms(start);
-            start = Clock::now();
-            transform.apply(far.result.p, n * p.no);
-            dispatch(d, n * rows,
-                     Outgoing<T>{transform.output.p, bo.p, m.keys.p, waves.p, poses, pos, rows, p.no});
-            d.sync();
-            times.projectOut += ms(start);
+#endif
+            for (int q = 0; q < n; q += batch) {
+                int chunk = std::min(n - q, batch);
+#ifdef __CUDACC__
+                if constexpr (std::is_same_v<T, float>)
+                    if (packed) {
+                        transform.output.resize(cells(4LL * chunk * width));
+                        if (far.apertures)
+                            d.run(chunk * width, FFTFields<true>{far.pack.p, offsets.p + q, grid.p,
+                                                                 transform.output.p, width, 2 * p.no});
+                        else
+                            d.run(chunk * width, FFTFields<false>{far.pack.p, offsets.p + q, grid.p,
+                                                                  transform.output.p, width, 2 * p.no});
+                        d.sync();
+                    }
+#endif
+                if (!packed) {
+                    far.result.resize(n * width);
+                    if (d.cpu) {
+                        Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
+#pragma omp parallel for schedule(dynamic, 32)
+                        for (int j = 0; j < n * width; ++j) {
+                            int t = j / width;
+                            far.result.p[j] =
+                                job.integrate(far.begin[t], far.begin[t + 1], grid.p[j % width]);
+                        }
+                    } else {
+                        far.det.resize(n * width);
+                        dispatch(d, n * width, RepeatGrid{grid.p, far.det.p, width});
+                        far.launch(width, kH, c.mixed);
+                        d.sync();
+                    }
+                }
+                times.field += ms(start);
+                start = Clock::now();
+                transform.apply(packed ? nullptr : far.result.p, chunk * p.no);
+                if (pw.size)
+                    dispatch(d, chunk * (rows / 2),
+                             OutPairs<T>{transform.output.p, pw.p, m.keys.p, waves.p, poses, pos + q,
+                                         rows / 2, p.no});
+                else
+                    dispatch(
+                        d, chunk * rows,
+                        Outgoing<T>{transform.output.p, bo.p, m.keys.p, waves.p, poses, pos + q, rows, p.no});
+                d.sync();
+                times.projectOut += ms(start);
+                start = Clock::now();
+            }
         }
         start = Clock::now();
         if (construct) {
