@@ -104,7 +104,32 @@ static void reflection() {
         }
     }
 }
+static void rotations() {
+    for (int L : {1, 4, 17, 64}) {
+        int stride = t::dStart(L + 1);
+        auto logs = t::logFactorials(2 * L);
+        std::vector<t::Inclination> args;
+        std::vector<double> angles = {0., 1.e-10, .171, pi / 2., 2.43, pi - 1.e-10, pi};
+        std::vector<double> ref(angles.size() * stride), computed(ref.size(), NAN);
+        std::vector<float> reduced(ref.size(), NAN);
+        for (size_t j = 0; j < angles.size(); ++j) {
+            args.push_back(t::Inclination::at(angles[j]));
+            t::wigner(angles[j], L, ref.data() + j * stride);
+        }
+        t::Develop<double> full{args.data(), logs.data(), computed.data(), L, stride};
+        t::Develop<float> mixed{args.data(), logs.data(), reduced.data(), L, stride};
+        for (int i = 0; i < int(args.size()) * (2 * L + 1) * (L + 1); ++i) {
+            full(i);
+            mixed(i);
+        }
+        for (size_t j = 0; j < ref.size(); ++j) {
+            check(std::abs(ref[j] - computed[j]) < 1.e-11, "Wigner rotation or symmetry");
+            check(std::abs(ref[j] - reduced[j]) < 5.e-8, "mixed Wigner rotation");
+        }
+    }
+}
 int main() {
+    rotations();
     reflection();
     orthogonality();
     mean();

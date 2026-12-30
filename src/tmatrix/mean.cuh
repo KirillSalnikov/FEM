@@ -1,5 +1,6 @@
 #pragma once
 #include "kernels.cuh"
+#include "rotation.hpp"
 #include "../multilevel.hpp"
 
 namespace eik::tm {
@@ -67,7 +68,7 @@ template <class T> struct Illumination {
 // Apply d^l(beta)^T separately to the two polarizations.
 template <class T> struct Rotate {
     const ModeKey* key;
-    const double* table;
+    const T* table;
     const Polar<T>* wave;
     Polar<T>* coeff;
     int stride, width, nb;
@@ -75,7 +76,7 @@ template <class T> struct Rotate {
         int u = i / width, q = i % width;
         auto k = key[u];
         int n = 2 * k.l + 1, first = u - 2 * (k.m + k.l);
-        const double* a = table + (q / nb) * stride + dStart(k.l) + k.m + k.l;
+        const T* a = table + (q / nb) * stride + dStart(k.l) + k.m + k.l;
         Polar<T> z{};
         for (int j = 0; j < n; j++) z = z + wave[(first + 2 * j) * width + q] * T(a[j * n]);
         coeff[i] = z;
@@ -137,21 +138,24 @@ template <class T> struct RollAverage {
     const Plan& p;
     int L, rows, angles, stride;
     Buffer<Polar<T>> det, coeff;
-    Buffer<double> rotation, weights;
+    Buffer<T> rotation;
+    Buffer<double> weights;
+    Buffer<Inclination> args;
+    Buffer<double> logfac;
     Buffer<Mueller> result;
-    std::vector<double> table;
     RollAverage(Device& d, const Plan& p, const Config& c)
         : d(d), p(p), L(p.rout), rows(size(L)), angles(int(c.theta.size())), stride(dStart(L + 1)), det(d),
-          coeff(d), rotation(d), weights(d), result(d, angles) {
+          coeff(d), rotation(d), weights(d), args(d), logfac(d, d.cpu ? 0 : 2 * L + 1), result(d, angles) {
         cells(int64_t(angles) * rows);
         std::vector<double> grid;
         for (double a : c.theta) grid.push_back(a * pi / 180.);
         basis(det, L, grid);
+        if (!d.cpu) logfac.set(logFactorials(2 * L).data());
         result.clear();
     }
     int capacity(int nb, int polar, size_t extra) const {
-        size_t per =
-            size_t(rows) * nb * 2 * sizeof(Polar<T>) + stride * sizeof(double) + sizeof(double) + extra;
+        size_t per = size_t(rows) * nb * 2 * sizeof(Polar<T>) + stride * sizeof(T) + sizeof(double) +
+                     sizeof(Inclination) + extra;
         size_t cap = std::min(d.budget - d.reserved, size_t(d.cpu ? 512 : 2048) << 20);
         size_t slab = std::min<size_t>(
             {size_t(polar), cap / per, size_t(INT_MAX / nb / rows), size_t(INT_MAX / stride)});
@@ -161,13 +165,27 @@ template <class T> struct RollAverage {
     void add(const ModeKey* key, const Polar<T>* waves, int nb, const std::vector<double>& beta,
              const std::vector<double>& w, bool mirror) {
         int n = int(beta.size()), width = n * nb;
-        table.resize(n * stride);
-        rotation.resize(table.size());
+        rotation.resize(size_t(n) * stride);
         weights.resize(n);
         coeff.resize(size_t(rows) * width);
+        if (d.cpu) {
+            // Keep the spin-1/2 recursion as an independent host reference.
+            if constexpr (std::is_same_v<T, double>) {
 #pragma omp parallel for schedule(static) if (n > 1)
-        for (int j = 0; j < n; ++j) wigner(beta[j], L, table.data() + j * stride);
-        rotation.set(table.data());
+                for (int j = 0; j < n; ++j) wigner(beta[j], L, rotation.p + j * stride);
+            } else
+                throw std::logic_error("host rotations require FP64");
+        } else {
+            // Only the inclinations travel over PCIe. Generate the matrices
+            // in FP64 on the GPU, rounding once for single-precision storage.
+            std::vector<Inclination> input;
+            input.reserve(n);
+            for (double angle : beta) input.push_back(Inclination::at(angle));
+            args.resize(n);
+            args.set(input.data());
+            d.run(cells(int64_t(n) * (2 * L + 1) * (L + 1)),
+                  Develop<T>{args.p, logfac.p, rotation.p, L, stride});
+        }
         weights.set(w.data());
         dispatch(d, rows * width, Rotate<T>{key, rotation.p, waves, coeff.p, stride, width, nb});
         Parseval<T> sum{coeff.p, det.p, weights.p, result.p, L, rows, width, nb, mirror};
