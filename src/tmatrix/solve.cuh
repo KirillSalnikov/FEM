@@ -39,6 +39,8 @@ inline int preview(const Config& c, double req) {
     }
     std::cout << "{\"dry_run\":true,";
     describe(std::cout, c, plan);
+    double ring = bytesPerRing(plan, c);
+    std::cout << ",\"ring_bytes\":" << ring << ",\"wave_cache_gib\":" << ring * plan.ni / (1u << 30);
     std::cout << ",\"order_parts\":" << parts
               << ",\"peak_coefficients\":" << (c.tm.construct() ? peak.count : 0.);
     std::cout << ",\"constructed\":" << int(c.tm.construct()) << ",\"saved\":" << int(!c.tm.meanOnly);
@@ -54,6 +56,7 @@ inline int preview(const Config& c, double req) {
         // Include one polar slab. Device work queues, FFT workspace and
         // variable-size paths can only increase the actual peak.
         build = rows * pair * (plan.no + plan.ph) + 2. * plan.no * plan.no * sizeof(Detector);
+        if (c.tm.waveCacheMiB) build += ring;
         if (construct)
             build +=
                 (cols * (parts > 1 ? 1 : plan.ni) + peak.bandCount) * pair + peak.tileCount * sizeof(Tile);
@@ -128,6 +131,7 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
     double peak = 0.;
     std::vector<Mueller> check(c.tm.checkLin || c.tm.nodal ? c.theta.size() : 0);
     double truncation = 0.;
+    WaveCache<T> cache(d, p, c);
     double init = ms(start);
     for (int u = 0; u < parts; ++u) {
         const auto& sub = groups[u];
@@ -138,7 +142,7 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
         if (c.n == 1.) {
             if (m.value.size) m.value.clear();
         } else
-            assemble(m, c, req, s, t, stats, check);
+            assemble(m, c, req, s, t, stats, check, cache);
         if (!c.tm.meanOnly) {
             auto before = Clock::now();
             save(m, c);
@@ -179,6 +183,9 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
     if (stats.remaining) std::cerr << "Fixed depth left " << stats.remaining << " final patches.\n";
     std::cout << "{\"backend\":\"" << (d.cpu ? "cpu" : "cuda") << "\",";
     describe(std::cout, c, p);
+    cache.report(std::cout);
+    const int64_t evaluations = c.n == 1. ? 0 : (int64_t(parts) * p.ni - cache.stats.reads) * p.ph;
+    std::cout << ",\"incident_evaluations\":" << evaluations;
     std::cout << ",\"order_parts\":" << parts << ",\"peak_coefficients\":" << peak;
     if (c.tm.checkLin) std::cout << ",\"input_projection_delta\":" << truncation;
     std::cout << ",\"constructed\":" << int(c.tm.construct()) << ",\"nodal\":" << int(c.tm.nodal)

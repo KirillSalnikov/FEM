@@ -424,6 +424,11 @@ def transition(cpu, gpu=None):
                  ["--tmatrix", "--nodal-mean", "--check-lin"],
                  ["--tmatrix", "--order-parts", 2],
                  ["--tmatrix", "--order-parts", 10, "--mean-only"],
+                 ["--tmatrix", "--wave-cache-mib", 1],
+                 ["--tmatrix", "--mean-only", "--order-parts", 2, "--scaled-cache"],
+                 ["--tmatrix", "--mean-only", "--order-parts", 2, "--wave-cache-mib", 1],
+                 ["--tmatrix", "--mean-only", "--order-parts", 2, "--wave-cache-mib", 8,
+                  "--scaled-cache", "--dry-run", "--precision", "double"],
                  ["--tmatrix", "--order-parts", 2, "--mean-only", "--nodal-mean"],
                  ["--tmatrix", "--mean-only", "--build-only"]):
         run(cpu, *base, *args, fail=True)
@@ -468,6 +473,10 @@ def transition(cpu, gpu=None):
         require(not full["indexable"] and streamed["indexable"] and
                 full["value_bytes"] == streamed["value_bytes"] and
                 streamed["minimum_buffer_bytes"] < 15*2**30, "invalid streaming limits")
+        scaled = preview(*band, "--order-parts", "3", "--wave-cache-mib", "512", "--scaled-cache")
+        require(.50 < scaled["wave_cache_gib"]/streamed["wave_cache_gib"] < .52
+                and scaled["minimum_buffer_bytes"] == streamed["minimum_buffer_bytes"] + scaled["ring_bytes"],
+                "compressed ring staging estimate")
         nodal = preview("--ka", "40", "--scice-column", "--nodal-mean", "--mean-only")
         require(not nodal["constructed"] and nodal["file_payload_bytes"] == 0,
                 "nodal diagnostic should not allocate T coefficients")
@@ -517,6 +526,16 @@ def transition(cpu, gpu=None):
         require(compare(a, b) < 1.e-5 and
                 abs(wide["input_projection_delta"]-small["input_projection_delta"]) < 1.e-5,
                 "packed FFT input across batch boundaries")
+        for limit, extra in [(1, []), (64, []), (64, ["--scaled-cache"])]:
+            p, cached, _ = run(gpu, *args, "--order-parts", 3, "--wave-cache-mib", limit, *extra)
+            require(p["cache_writes"] > 0 and p["cache_reads"] == 2*p["cache_writes"]
+                    and p["cache_bytes"] == p["cache_writes"] * p["ring_bytes"] <= limit*2**20
+                    and bool(p["scaled_cache"]) == bool(extra), "wave cache allocation")
+            n = p["incidences"]
+            require((n < p["incident_evaluations"] < 3*n if limit == 1
+                     else p["incident_evaluations"] == n), "wrong number of cached polar rings")
+            require(compare(a, cached) < (3.e-4 if extra else 1.e-5), "cache transfer changed mean")
+
         # Exercise the warp sum, batched rotations and circular channels
         # on a small object where a separate double host run is inexpensive.
         for shape, lin, lout in [(["--mu", 0], 48, 24), (["--obj", "examples/tetra.obj"], 7, 12)]:

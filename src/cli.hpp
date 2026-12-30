@@ -49,6 +49,8 @@ Transition matrix (one size, default projected, depth 8)
   --mean-only              construct and average in memory, skip the matrix file
   --nodal-mean             use incident quadrature and analytic roll averaging
   --order-parts N          assemble disjoint Fourier differences in N passes (--tmatrix --mean-only)
+  --wave-cache-mib N       limit host cache of outgoing waves (CUDA, --order-parts > 1)
+  --scaled-cache           quantize groups of 32 fields to int16 (opt in, mixed only)
   --check-lin              compute both means on the same rays, write _nodal.csv
   --dry-run                print orders and storage estimate before allocating
                            the default matrix file is <output stem>_T.femt
@@ -130,7 +132,8 @@ inline bool powerOfTwo(int n) {
 }
 struct TRequest {
     bool enabled = false, buildOnly = false, meanOnly = false, dry = false;
-    bool nodal = false, checkLin = false;
+    bool nodal = false, checkLin = false, scaledCache = false;
+    int waveCacheMiB = 0;
     bool construct() const { return !(meanOnly && nodal); }
     int lin = 0, lout = 0, nt = 0, nphi = 0, nout = 0, orderParts = 0;
 };
@@ -241,6 +244,10 @@ struct Config {
                     tm.nphi = val;
                 else
                     tm.nout = val;
+            } else if (k == "--scaled-cache") {
+                tm.scaledCache = true;
+            } else if (k == "--wave-cache-mib") {
+                tm.waveCacheMiB = integer(next(), 1, 1 << 26);
             } else if (k == "--order-parts") {
                 tm.orderParts = integer(next(), 1, 4096);
             } else if (k == "--nodal-mean") {
@@ -521,6 +528,8 @@ struct Config {
                          (sampling == "prism" || (sampling == "auto" && (scice || fast) && mu == 0.));
             focus = useSymmetry && (sampling == "hollow" || (sampling == "auto" && mu > 0.));
         }
+        if ((tm.waveCacheMiB && tm.orderParts < 2) || (tm.scaledCache && !tm.waveCacheMiB))
+            throw std::invalid_argument("wave cache requires --order-parts > 1, use --wave-cache-mib N");
         if (tm.orderParts && (!tm.enabled || !tm.meanOnly || tm.nodal || tm.buildOnly))
             throw std::invalid_argument(
                 "--order-parts requires --tmatrix --mean-only with a finite incident expansion");
@@ -573,6 +582,9 @@ struct Config {
                 (precision == "mixed" ||
                  (precision == "auto" && sweep && (kmin >= 64. || (tm.enabled && kmin >= 16. && n >= 1.01)) &&
                   kmax * (mesh.present() ? sqrt(3.) : sqrt(1. + diameter * diameter)) <= 2048.));
+        if (tm.waveCacheMiB && cpu && !tm.dry)
+            throw std::invalid_argument("--wave-cache-mib requires CUDA, or use --dry-run for estimates");
+        if (tm.scaledCache && !mixed) throw std::invalid_argument("--scaled-cache requires mixed precision");
         if (fast) {
             if (!projected || !sweep) throw std::invalid_argument("--fast requires a projected average");
             if (!fluxSet) minFlux = 1.e-7;

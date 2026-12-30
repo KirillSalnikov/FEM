@@ -1,6 +1,7 @@
 #pragma once
 #include "mean.cuh"
 #include "project.cuh"
+#include "cache.hpp"
 #include <optional>
 namespace eik::tm {
 inline std::vector<Detector> observationGrid(const Rule& outgoing) {
@@ -26,7 +27,7 @@ inline int tTrace(const Config& c, Device& d, const Shape* s, const std::vector<
 
 template <class T>
 void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Timing& times, Transport& stats,
-              std::vector<Mueller>& check) {
+              std::vector<Mueller>& check, WaveCache<T>& cache) {
     auto start = Clock::now();
     const Plan& p = m.plan;
     Device& d = m.device;
@@ -71,6 +72,11 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     // Slabs only partition the polar quadrature. The FFT of a complete
     // circle and the contributions of a single incident wave stay together.
     size_t available = d.budget - d.reserved;
+    if (cache.rings) {
+        if (available < cache.per)
+            throw std::runtime_error("insufficient device memory to stage a wave ring");
+        available -= cache.per;
+    }
     size_t slabBytes = (size_t(rows) * p.ph + nb + (p.parts > 1 ? cols : 0)) * sizeof(Polar<T>);
     int maxPolar = std::min({p.ni, INT_MAX / std::max(nb, 1), INT_MAX / rows / p.ph});
     if (p.parts > 1) maxPolar = std::min(maxPolar, INT_MAX / cols);
@@ -112,7 +118,8 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     times.projectOut += ms(start);
     for (int base = 0; base < p.ni; base += slab) {
         int nr = std::min(p.ni - base, slab), poses = nr * p.ph;
-        for (int pos = 0; pos < poses; pos += front) {
+        int skip = p.part ? cache.transfer(p.part, base, nr, waves.p) : 0;
+        for (int pos = skip * p.ph; pos < poses; pos += front) {
             start = Clock::now();
             int n = std::min(front, poses - pos);
             std::vector<Light> l;
@@ -187,6 +194,7 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
                 start = Clock::now();
             }
         }
+        if (!p.part) cache.transfer(0, base, nr, waves.p);
         start = Clock::now();
         if (construct) {
             if (p.parts > 1) {
