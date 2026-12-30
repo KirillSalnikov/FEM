@@ -1,6 +1,7 @@
 #pragma once
 #include "mesh.hpp"
 #include "transport.cuh"
+#include "loss.hpp"
 #include <exception>
 #include <vector>
 
@@ -130,9 +131,10 @@ struct MeshTrace {
     std::vector<Hop> hops;
     std::vector<Mode> direct, output;
     Transport stats;
-    template <bool Record = false>
+    std::vector<Line> attenuation;
+    template <bool Record = false, bool Lossy = false>
     void run(const Mesh& mesh, int pose, const Light& l, double index, int depth, double tau, bool projected,
-             double minFlux, double aperture) {
+             double minFlux, double aperture, double kappa = 0., double minKH = 0.) {
         const int nfaces = int(mesh.panels.size());
         const int start = pose * nfaces;
         Visibility visibility{mesh, {}, {}};
@@ -148,31 +150,44 @@ struct MeshTrace {
         if (direct.empty()) throw std::runtime_error("mesh has no illuminated area");
         double cutoff = 0.;
         std::vector<Mode> front = direct, next;
+        std::vector<Line> loss, pending;
+        if constexpr (Lossy) loss.resize(direct.size());
         for (int level = 0; !front.empty(); level++) {
             stats.depth = level;
             stats.modes += front.size();
             if (level == depth) stats.remaining += front.size();
             next.clear();
+            if constexpr (Lossy) pending.clear();
             for (auto& mode : front) {
                 const int from = mode.panel - start;
                 const auto& f = mesh.panels[from];
                 const auto& m = mode.support;
                 const Wave& w = mode.wave;
-                if (!projected) output.push_back(mode);
+                Line line{};
+                if constexpr (Lossy) line = loss[&mode - front.data()];
+                if (!projected) {
+                    output.push_back(mode);
+                    if constexpr (Lossy) attenuation.push_back(line);
+                }
                 Branch b[2];
                 int n = splitMesh(mesh.panels.data(), nfaces, from, w.d, index, b, !mesh.bullet.empty());
+                if constexpr (Lossy) absorbingFresnel(f, w.d, index, kappa, b, n);
                 if (n == 1) ++stats.tir;
                 if (!level)
                     for (int j = 0; j < n; ++j) cutoff = std::max(cutoff, tau * b[j].F.sq());
                 for (int j = 0; j < n; ++j) {
                     const auto& ray = b[j];
                     Wave wave{ray.d, w.delay + ray.optical, ray.F * w.value};
-                    const double power = wave.value.sq(), c = dot(ray.d, f.n);
+                    double power = wave.value.sq();
+                    const double c = dot(ray.d, f.n);
+                    if constexpr (Lossy) power *= maxTransmission(line, m, minKH);
                     if (!ray.ice && projected) {
                         visibility.clear(m, from, -1, ray.d, false, [&](const Mask& p) {
                             double area = p.area() * f.jacobian();
-                            if (area * area * power * (1. + c * c) >= aperture * aperture)
+                            if (area * area * power * (1. + c * c) >= aperture * aperture) {
                                 output.push_back({wave, p, mode.panel, mode.pilot});
+                                if constexpr (Lossy) attenuation.push_back(line);
+                            }
                         });
                     }
                     if (level == depth || (!ray.ice && (mesh.convex || f.hull)) || power == 0.) continue;
@@ -204,25 +219,51 @@ struct MeshTrace {
                         if (target.area() <= 1.e-17) continue;
                         visibility.clear(target, k, from, -ray.d, ray.ice, [&](const Mask& p) {
                             next.push_back({wave, p, start + k, parent});
+                            if constexpr (Lossy)
+                                pending.push_back(carryLoss(line, f, g, ray.d, ray.ice ? kappa : 0.));
                         });
                     }
                 }
             }
             front.swap(next);
+            if constexpr (Lossy) loss.swap(pending);
         }
+    }
+};
+// Optional one-point quadrature for comparing attenuation conventions.
+// Compute this once per exit even when many sizes or angles share it.
+struct CentroidLoss {
+    const Mode* mode;
+    Line* lines;
+    EHD void operator()(int index) const {
+        const auto& m = mode[index].support;
+        const Line l = lines[index];
+        const UV o = m.v[0];
+        double sum = 0., area = 0.;
+        for (int i = 1; i + 1 < m.n; ++i) {
+            UV x = m.v[i], y = m.v[i + 1];
+            double w = (x.x - o.x) * (y.y - o.y) - (y.x - o.y) * (x.y - o.y);
+            area += w;
+            sum += (l(x) + l(y) + l(o)) * (w / 3.);
+        }
+        lines[index] = {0., 0., area == 0. ? l(o) : sum / area};
     }
 };
 // A CPU reference is useful on general nonconvex meshes. Diffraction and
 // reduction of any resulting exit list can run on the GPU unchanged.
 inline int traceMesh(const Mesh& mesh, double index, const std::vector<Light>& sun, int depth, double tau,
-                     Buffer<Mode>& rows, Transport& stats, bool projected, double minFlux,
-                     double minAperture) {
+                     Buffer<Mode>& rows, Transport& stats, bool projected, double minFlux, double minAperture,
+                     Buffer<Line>* optical = nullptr, double kappa = 0., double minKH = 0.) {
     std::vector<MeshTrace> traces(sun.size());
     std::exception_ptr error;
 #pragma omp parallel for schedule(dynamic) if (sun.size() > 1)
     for (int i = 0; i < int(sun.size()); i++) {
         try {
-            traces[i].run(mesh, i, sun[i], index, depth, tau, projected, minFlux, minAperture);
+            if (kappa > 0.)
+                traces[i].run<false, true>(mesh, i, sun[i], index, depth, tau, projected, minFlux,
+                                           minAperture, kappa, minKH);
+            else
+                traces[i].run(mesh, i, sun[i], index, depth, tau, projected, minFlux, minAperture);
         } catch (...) {
 #pragma omp critical(fem_mesh_error)
             {
@@ -246,6 +287,15 @@ inline int traceMesh(const Mesh& mesh, double index, const std::vector<Light>& s
         for (const auto& t : traces) out.insert(out.end(), t.direct.begin(), t.direct.end());
     stats.lastDirect = int(out.size());
     for (const auto& t : traces) out.insert(out.end(), t.output.begin(), t.output.end());
+    if (kappa > 0.) {
+        std::vector<Line> opticalDepth(stats.lastDirect);
+        opticalDepth.reserve(all);
+        for (const auto& t : traces)
+            opticalDepth.insert(opticalDepth.end(), t.attenuation.begin(), t.attenuation.end());
+        if (!optical || opticalDepth.size() != all) throw std::logic_error("misaligned absorption data");
+        optical->resize(all);
+        optical->set(opticalDepth.data());
+    }
     rows.resize(all);
     rows.set(out.data());
     return int(all);

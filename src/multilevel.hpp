@@ -45,7 +45,37 @@ inline Guide pilot(const Config& c) {
 // The fast convex path can discard exited rays immediately. An
 // arbitrary closed surface also needs visibility through the air.
 inline int importedTransport(const Config& c, Device& d, const Shape* s, const std::vector<Light>& lights,
-                             const Light* sun, const Level& level, Buffer<Mode>& data, Transport& stats) {
+                             const Light* sun, const Level& level, TraceRows& data, Transport& stats) {
+    if (c.kappa > 0.) {
+        Mesh native;
+        if (!c.mesh.present()) {
+            Shape body(c.n, c.diameter, c.mu, c.wholeCaps);
+            native.req = body.req;
+            native.convex = c.mu == 0.;
+            native.panels.assign(body.f, body.f + faces);
+            for (int i = 0; i < faces; ++i) native.panels[i].hull = (native.convex || (i >= 6 && i < 12));
+        }
+        const auto& mesh = c.mesh.present() ? c.mesh : native;
+        double minKH = *std::min_element(c.sizes.begin(), c.sizes.end()) / mesh.req;
+        auto finish = [&](int size) {
+            if (c.centroidAbsorption) d.run(size, CentroidLoss{data.p, data.attenuation.p});
+            return size;
+        };
+        if (c.projected && !d.cpu) {
+            Transport attempt;
+            int n = occluded<true>(d, s, sun, int(lights.size()), int(mesh.panels.size()), level.depth, c.tau,
+                                   data, attempt, level.flux, level.aperture, mesh.transferFan(),
+                                   &data.attenuation, minKH);
+            if (n >= 0) {
+                accumulate(stats, attempt, true);
+                stats.lastDirect = attempt.lastDirect;
+                return finish(n);
+            }
+            ++stats.fallbackBatches;
+        }
+        return finish(traceMesh(mesh, c.n, lights, level.depth, c.tau, data, stats, c.projected, level.flux,
+                                level.aperture, &data.attenuation, c.kappa, minKH));
+    }
     if (c.mesh.convex && c.projected && !d.cpu)
         return prism<true>(d, s, sun, int(lights.size()), level.depth, c.tau, data, stats, level.flux,
                            level.aperture, int(c.mesh.panels.size()), pilot(c));
@@ -86,7 +116,7 @@ class Integrator {
         return c.mirrorControl ? MirrorControl::prism(kH, c.diameter, c.n, c.theta[i]) : MirrorControl{};
     }
     std::vector<Record> rows;
-    Buffer<Mode> data;
+    TraceRows data;
 
     int hostLanes = 1;
 
@@ -102,9 +132,9 @@ class Integrator {
             {nodes, group * std::min(128, omp_get_max_threads()), int(std::min<size_t>(128, capacity))});
     }
     int transport(Device& target, const Level& level, const std::vector<Light>& lights, const Light* sun,
-                  Buffer<Mode>& result, Transport& block, int cycles, bool fine) const {
+                  TraceRows& result, Transport& block, int cycles, bool fine) const {
         int count = int(lights.size());
-        int n = c.mesh.present() ? importedTransport(c, target, model, lights, sun, level, result, block)
+        int n = c.generalTrace() ? importedTransport(c, target, model, lights, sun, level, result, block)
                 : usePrism() ? prism(target, model, sun, count, level.depth, c.tau, result, block, level.flux,
                                      level.aperture, faces, pilot(c), cycles)
                              : propagate(target, model, sun, count, level.depth, c.tau, true, result, block,
@@ -137,7 +167,7 @@ class Integrator {
     void integrateHost(int level, const FarField& far, const std::vector<int>& ids,
                        const std::vector<Light>& sun, const std::vector<Rotation>& rot, Mueller* sums) const {
         int nt = int(ids.size());
-        Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
+        Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH, far.attenuation};
 #pragma omp parallel for schedule(dynamic)
         for (int j = 0; j < nt; ++j) {
             std::vector<MirrorFacet> facets;
@@ -149,7 +179,7 @@ class Integrator {
     }
     struct Lane {
         Device host{Device::HostWorker{}};
-        Buffer<Mode> data{host};
+        TraceRows data{host};
         int size = 0;
         Transport tr;
         std::unique_ptr<FarField> far;
@@ -204,7 +234,8 @@ class Integrator {
                 auto& a = lane[i];
                 a.far = std::make_unique<FarField>(
                     a.host, model, a.data, a.size, 1, c.projected ? a.tr.lastDirect : 0, level.aperture,
-                    usePrism() || (c.mesh.present() && c.projected), a.sun.data(), int(c.mesh.screen.size()));
+                    usePrism() || (c.generalTrace() && c.projected), a.sun.data(), int(c.mesh.screen.size()),
+                    a.data.attenuation.p);
             });
             times.prepare += ms(start);
             start = Clock::now();
@@ -215,7 +246,7 @@ class Integrator {
                 int j = k % nt, i = order[k / nt];
                 auto& a = lane[i];
                 const auto& f = *a.far;
-                Radiation job{f.shape, f.rows, f.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
+                Radiation job{f.shape, f.rows, f.src.p, nullptr, nullptr, nullptr, 0, 0, kH, f.attenuation};
                 Mueller sum{};
                 hostRay(job, f.begin[0], f.begin[1], a.sun[0], a.rot, controls[j], c.theta[ids[j]], sum);
                 partial.p[i * nt + j] = sum;
@@ -279,7 +310,8 @@ class Integrator {
             times.transport += ms(start);
             start = Clock::now();
             FarField far(d, model, data, n, count, c.projected ? block.lastDirect : 0, level.aperture,
-                         usePrism() || (c.mesh.present() && c.projected), sun.p, int(c.mesh.screen.size()));
+                         usePrism() || (c.generalTrace() && c.projected), sun.p, int(c.mesh.screen.size()),
+                         data.attenuation.p);
             d.sync();
             times.prepare += ms(start);
             start = Clock::now();
@@ -802,9 +834,10 @@ class Integrator {
             out << ",\"previous_traced\":" << priorTraced << ",\"previous_at_limit\":" << priorLimit
                 << ",\"integration_cumulative_ms\":" << priorMs + integratedMs;
         const bool passed = worst <= c.target;
-        out << ",\"convergence_scope\":\""
-            << (c.adaptive ? "orientation" : "fixed_plan")
-            << (!depthTrials.empty() ? "_and_depth_probes" : c.automatic ? "_and_exhaustion" : "_only")
+        out << ",\"convergence_scope\":\"" << (c.adaptive ? "orientation" : "fixed_plan")
+            << (!depthTrials.empty() ? "_and_depth_probes"
+                : c.automatic        ? "_and_exhaustion"
+                                     : "_only")
             << "\",\"depth_status\":\""
             << (!depthTrials.empty() ? (depthPassed() ? "passed" : "unresolved")
                 : c.automatic        ? "exhausted"

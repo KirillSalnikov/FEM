@@ -69,9 +69,9 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
                     Transport& stats, Times& t) {
     // Identical media have zero scattered field. In particular a grazing
     // wave has a nonzero tangential trace but creates no interface event.
-    if (shape.n == 1.) return;
+    if (c.transparent()) return;
     Sequence sequence(c);
-    Buffer<Mode> rows(d);
+    TraceRows rows(d);
 #ifdef __CUDACC__
     std::vector<View> views;
     if (!d.cpu && c.sweep)
@@ -90,7 +90,7 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
         Buffer<Light> sun(d, count);
         sun.set(lights.data());
         bool convexPrism = c.wholeCaps && c.projected;
-        int n = c.mesh.present()
+        int n = c.generalTrace()
                     ? importedTransport(c, d, s, lights, sun.p,
                                         Level{c.depth, batch, c.minFlux, c.minAperture}, rows, stats)
                 : convexPrism ? prism(d, s, sun.p, count, c.depth, c.tau, rows, stats, c.minFlux,
@@ -103,7 +103,8 @@ inline void compute(const Config& c, Device& d, const Shape& shape, const Shape*
         t.transport += ms(start);
         start = Clock::now();
         FarField far(d, s, rows, n, count, c.projected ? stats.lastDirect : 0, c.minAperture,
-                     convexPrism || (c.mesh.present() && c.projected), sun.p, int(c.mesh.screen.size()));
+                     convexPrism || (c.generalTrace() && c.projected), sun.p, int(c.mesh.screen.size()),
+                     rows.attenuation.p);
         d.sync();
         t.prepare += ms(start);
         start = Clock::now();
@@ -168,7 +169,13 @@ int run(const Config& c) {
     Buffer<BulletLink> shared(d, c.mesh.bullet.size());
     Buffer<int> neighbors(d);
     Buffer<Rim> rims(d, c.mesh.rims.size());
-    Buffer<Face> panels(d, c.mesh.panels.size() + c.mesh.screen.size());
+    Buffer<Face> panels(d, c.mesh.present() ? c.mesh.panels.size() + c.mesh.screen.size()
+                                            : (c.kappa > 0. && !d.cpu && c.projected ? faces : 0));
+    if (!c.mesh.present() && panels.size) {
+        for (int i = 0; i < faces; ++i) shape.f[i].hull = (c.mu == 0. || (i >= 6 && i < 12));
+        panels.set(shape.f);
+        shape.panels = panels.p;
+    }
     if (c.mesh.present()) {
         if (c.mesh.screen.empty())
             panels.set(c.mesh.panels.data());
@@ -193,6 +200,7 @@ int run(const Config& c) {
             shape.neighbors = neighbors.p;
         }
     }
+    shape.kappa = c.kappa;
     shape.mixedTrace = c.mixedTrace;
     body.set(&shape);
     if (c.tm.enabled) {
@@ -203,7 +211,7 @@ int run(const Config& c) {
     Times t;
     double init = ms(start);
     std::optional<Integrator> integration;
-    if (c.multilevel() && shape.n != 1.) {
+    if (c.multilevel() && !c.transparent()) {
         integration.emplace(c, d, shape, body.p, stats, t, batch);
         integration->integrate(out.sums);
         integration->checkDepth(out.sums);
@@ -252,14 +260,17 @@ int run(const Config& c) {
         std::cout << ",\"cosine_range\":" << c.domain.cosineRange
                   << ",\"gamma_range_deg\":" << c.domain.gammaRange * 180. / pi
                   << ",\"mirror\":" << int(c.domain.mirror);
-    if (shape.n == 1.) std::cout << ",\"transparent\":true";
+    if (c.kappa > 0.)
+        std::cout << ",\"absorption\":\"" << (c.centroidAbsorption ? "centroid" : "integrated") << "\"";
+    if (c.transparent()) std::cout << ",\"transparent\":true";
     if (c.sweep)
         std::cout << ",\"seed\":" << c.seed;
     else
         std::cout << ",\"beta_deg\":" << c.beta << ",\"gamma_deg\":" << c.gamma;
     std::cout << ",\"auto_depth\":" << int(c.automatic) << ",\"depth_cap\":" << c.depth
               << ",\"diffraction\":\"" << (c.projected ? "projected" : "surface")
-              << "\",\"dimensionless\":" << int(c.dimensionless) << ",\"index\":" << c.n;
+              << "\",\"dimensionless\":" << int(c.dimensionless) << ",\"index\":" << c.n
+              << ",\"kappa\":" << c.kappa;
     if (!c.mesh.present()) std::cout << ",\"mu\":" << c.mu << ",\"D_over_H\":" << c.diameter;
     std::cout << ",\"wavelength_um\":" << c.lambda << ",\"ka\":[";
     for (size_t k = 0; k < c.sizes.size(); ++k) std::cout << (k ? "," : "") << c.sizes[k];

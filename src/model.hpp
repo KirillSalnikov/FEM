@@ -131,6 +131,7 @@ struct Domain {
 struct Shape {
     Face f[faces];
     double n, mu, req;
+    double kappa = 0.;
     const Face* panels = nullptr;
     const Rim* rims = nullptr;
     int count = faces;

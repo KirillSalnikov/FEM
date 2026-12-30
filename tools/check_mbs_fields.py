@@ -35,7 +35,7 @@ def mbs(args, ka, poses, keep):
     cmd = [args.worker, "--trace-cutoff-jones", "1e-7"]
     if keep:
         cmd += ["--keep-fragments"]
-    cmd += ["1", ".7", "1.3116", ".532", str(args.depth), "0", "--optics", "0.0", "1",
+    cmd += ["1", ".7", "1.3116", ".532", str(args.depth), "0", "--optics", str(args.kappa), str(args.absorption_points),
             "--k-eq", str(ka)]
     if args.scice_column:
         cmd += ["--particle", "1", "1", str(args.aspect)]
@@ -61,10 +61,10 @@ def fem(args, ka, poses):
         path = Path(work) / "matrix.csv"
         for beta, gamma in poses:
             cmd = [args.fem, *geometry, "--ka", str(ka),
-                   "--ri", "1.3116", "0", "--wavelength-um", ".532", "--jones",
+                   "--ri", "1.3116", str(args.kappa), "--wavelength-um", ".532", "--jones",
                    "--beta", str(np.rad2deg(beta)), "--gamma", str(np.rad2deg(gamma)),
                    "--theta-points", "181", "--depth", str(args.depth), "--cutoff", "1e-7",
-                   "--diffraction", "projected", "--min-flux", str(args.min_flux),
+                   "--diffraction", "projected", "--absorption", args.absorption, "--min-flux", str(args.min_flux),
                    "--min-aperture", str(args.min_aperture), "--precision", "double", "--output", path]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode:
@@ -119,6 +119,9 @@ def main():
     parser.add_argument("--min-flux", type=float, default=0., help="optional FEM throughput cutoff")
     parser.add_argument("--min-aperture", type=float, default=0., help="optional FEM exit-patch cutoff")
     parser.add_argument("--depth", type=int, default=8)
+    parser.add_argument("--kappa", type=float, default=0., help="nonnegative extinction index")
+    parser.add_argument("--absorption", choices=("integrated", "centroid"), default="integrated")
+    parser.add_argument("--absorption-points", type=int, default=1, help="MBS-fast path-length samples (-1 for all vertices)")
     args = parser.parse_args()
     if args.count < 1 or args.depth < 1 or any(not 0 < k < np.inf for k in args.ka):
         parser.error("positive size, number of directions and depth required")
@@ -139,6 +142,10 @@ def main():
         if not (0 < h < np.inf and 0 < d < np.inf and 0 < mu < 1):
             parser.error("positive dimensions and a cavity depth in (0,1) required")
         args.native = ["--particle", "10", str(h), str(d), str(np.rad2deg(np.arctan2(h * mu, d)))]
+    if not (0 <= args.kappa < np.inf) or (not args.kappa and args.absorption == "centroid"):
+        parser.error("nonnegative extinction index required, positive in centroid mode")
+    if args.absorption_points != -1 and not 1 <= args.absorption_points < 2**31:
+        parser.error("use -1 for all vertices, 1 for the centroid, or a positive point count")
     poses = [angles(i, args.count) for i in range(args.count)]
     for k in args.ka:
         if args.scice_column:
@@ -155,7 +162,8 @@ def main():
             geometry = {"file": str(args.particle_file), "shadow": args.shadow}
         x = fem(args, k, poses)
         report = {**geometry, "ka": k, "depth": args.depth, "count": len(poses),
-                  "min_flux": args.min_flux, "min_aperture": args.min_aperture,
+                  "kappa": args.kappa, "absorption": args.absorption,
+                  "absorption_points": args.absorption_points, "min_flux": args.min_flux, "min_aperture": args.min_aperture,
                   "default": delta(x, mbs(args, k, poses, False), poses),
                   "keep_fragments": delta(x, mbs(args, k, poses, True), poses)}
         print(json.dumps(report, allow_nan=False), flush=True)

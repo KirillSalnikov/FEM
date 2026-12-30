@@ -34,7 +34,8 @@ Shape and material
   --k-eq X | --ka X        k times equal-volume radius, overrides physical H
   --ka-list X,Y,...        reuse the transport at several sizes
   --wavelength-um W        vacuum wavelength in micrometres (0.532)
-  --ri N 0 | --index N     real index relative to air (1.3116)
+  --ri N K | --index N     relative index N+iK, K >= 0 (1.3116 0)
+  --absorption integrated|centroid   Beer amplitude over each patch (integrated)
   Without size flags use H from --particle if given, or ka=200.
 
 Illumination and detectors (all angles in degrees)
@@ -240,7 +241,7 @@ struct Config {
         if (in.bad() || theta.empty()) throw std::invalid_argument("empty or unreadable orientation plan");
     }
 
-    double diameter = .7, mu = .8, n = 1.3116, lambda = .532, tau = 1.e-10;
+    double diameter = .7, mu = .8, n = 1.3116, kappa = 0., lambda = .532, tau = 1.e-10;
     double minFlux = 0., minAperture = 0.;
     std::string precision = "auto";
     int tirCycles = -1;
@@ -261,6 +262,9 @@ struct Config {
     bool resume = false;
     std::filesystem::path state;
     std::filesystem::path output = "mueller.csv";
+    bool centroidAbsorption = false;
+    bool transparent() const { return n == 1. && kappa == 0.; }
+    bool generalTrace() const { return mesh.present() || kappa > 0.; }
     explicit Config(int argc, char** argv) {
         std::string depthProbe;
         bool depthParams = false, explicitDepthTolerance = false;
@@ -381,8 +385,14 @@ struct Config {
                 lambda = real();
             else if (k == "--ri" || k == "--index") {
                 n = real();
-                if (k == "--ri" && real() != 0.)
-                    throw std::invalid_argument("absorption is unsupported, use --ri N 0");
+                kappa = k == "--ri" ? real() : 0.;
+                if (kappa < 0. || !std::isfinite(kappa * kappa * kappa * kappa))
+                    throw std::invalid_argument("expected nonnegative finite extinction index in --ri N K");
+            } else if (k == "--absorption") {
+                auto p = next();
+                if (p != "integrated" && p != "centroid")
+                    throw std::invalid_argument("expected integrated or centroid absorption");
+                centroidAbsorption = p == "centroid";
             } else if (k == "--beta") {
                 fixed = true;
                 beta = real();
@@ -586,6 +596,9 @@ struct Config {
         }
         if (!tm.source.empty() && !rebuildOption.empty())
             throw std::invalid_argument(rebuildOption + " is incompatible with --from-tmatrix");
+        if (centroidAbsorption && kappa == 0.)
+            throw std::invalid_argument("centroid absorption requires nonzero --ri N K");
+        if (kappa > 0. && !explicitModel) projected = true;
         if (joined && !rosette) throw std::invalid_argument("--rosette-joined requires --particle 3");
         if (rosette && shadow.empty() && (!explicitModel || projected)) shadow = "convex-hull";
         if (!meshFile.empty() || rosette) {
@@ -720,7 +733,7 @@ struct Config {
         if (depthParams && depthProbe.empty())
             throw std::invalid_argument("depth sampling settings require --depth-check");
         if (!depthProbe.empty()) {
-            if (!multilevel() || automatic || n == 1.)
+            if (!multilevel() || automatic || transparent())
                 throw std::invalid_argument("--depth-check requires a nontransparent --fullauto or "
                                             "--orientation-plan calculation at a fixed depth");
             if (!explicitDepthTolerance) depthTolerance = target;
@@ -774,6 +787,15 @@ struct Config {
                 (precision == "mixed" ||
                  (precision == "auto" && sweep && (kmin >= 64. || (tm.enabled && kmin >= 16. && n >= 1.01)) &&
                   kmax * (mesh.present() ? sqrt(3.) : sqrt(1. + diameter * diameter)) <= 2048.));
+        if (kappa > 0.) {
+            if (tirCycles > 0 || beamFocus)
+                throw std::invalid_argument(
+                    "lossy rays require individual segments, disable --tir-cycles on and --sampling beams");
+            if (precision == "mixed" || mixedTrace)
+                throw std::invalid_argument(
+                    "absorption currently requires double tracing and aperture arithmetic");
+            mixed = false;
+        }
         if (tm.waveCacheMiB && cpu && !tm.dry)
             throw std::invalid_argument("--wave-cache-mib requires CUDA, or use --dry-run for estimates");
         if (tm.cacheBits && !mixed) throw std::invalid_argument("--cache-bits requires mixed precision");
@@ -851,7 +873,7 @@ struct Config {
         if (output.empty()) throw std::invalid_argument("empty output path");
         if (output.extension() != ".csv") output /= "mueller.csv";
         if (!state.empty()) {
-            if (!adaptive || n == 1.)
+            if (!adaptive || transparent())
                 throw std::invalid_argument("checkpoints require a nontransparent --fullauto problem");
             if (state.extension() == ".csv" || state == output)
                 throw std::invalid_argument("use a separate non-CSV checkpoint, e.g. run.fem");

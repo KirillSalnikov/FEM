@@ -106,7 +106,7 @@ template <class T> struct WaveCache {
         return std::numeric_limits<size_t>::max() / 2;
     }
     WaveCache(Device& device, const Plan& p, const Config& c) : d(device), bits(c.tm.cacheBits) {
-        if (!c.tm.waveCacheMiB || c.n == 1.) return;
+        if (!c.tm.waveCacheMiB || c.transparent()) return;
         lastPart = p.parts - 1;
         if (d.cpu || (bits && !std::is_same_v<T, float>))
             throw std::invalid_argument("wave cache requires CUDA, scaled storage needs mixed precision");

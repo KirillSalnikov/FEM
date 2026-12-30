@@ -8,11 +8,13 @@ inline void describe(std::ostream& out, const Config& c, const Plan& plan) {
     plan.report(out);
     out << ",\"coefficient_bytes\":" << (c.mixed ? 8 : 16)
         << ",\"value_bytes\":" << plan.count * (c.mixed ? 8 : 16) << ",\"ka\":" << c.sizes.front()
-        << ",\"wavelength_um\":" << c.lambda << ",\"index\":" << c.n << ",\"diffraction\":\""
-        << (c.projected ? "projected" : "surface") << "\",\"depth_cap\":" << c.depth
+        << ",\"wavelength_um\":" << c.lambda << ",\"index\":" << c.n << ",\"kappa\":" << c.kappa
+        << ",\"diffraction\":\"" << (c.projected ? "projected" : "surface") << "\",\"depth_cap\":" << c.depth
         << ",\"auto_depth\":" << int(c.automatic) << ",\"cutoff\":" << c.tau << ",\"min_flux\":" << c.minFlux
         << ",\"min_aperture\":" << c.minAperture;
     out << ",\"trace_precision\":\"" << (c.mixedTrace ? "mixed" : "double") << "\"";
+    if (c.kappa > 0.)
+        out << ",\"absorption\":\"" << (c.centroidAbsorption ? "centroid" : "integrated") << "\"";
     if (c.rosette) out << ",\"bullet_links\":" << c.mesh.bullet.size();
     if (c.mesh.present() && c.projected) out << ",\"shadow\":\"" << c.shadow << "\"";
     if (!c.mesh.present() && c.mu == 0.) out << ",\"caps\":\"" << (c.wholeCaps ? "whole" : "split") << "\"";
@@ -53,7 +55,7 @@ inline int preview(const Config& c, double req) {
     const double resident = (construct ? matrix - sizeof(int) * cols : 0.) +
                             sizeof(ModeKey) * (construct ? std::max(rows, cols) : rows);
     double build = 0.;
-    if (c.n != 1.) {
+    if (!c.transparent()) {
         const double pair = c.mixed ? sizeof(Polar<float>) : sizeof(Polar<double>);
         // Include one polar slab. Device work queues, FFT workspace and
         // variable-size paths can only increase the actual peak.
@@ -141,7 +143,7 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
         if (parts > 1)
             std::cerr << "Order partition " << u + 1 << "/" << parts << " (" << sub.count << " entries)\n";
         Matrix<T> m(d, sub, c.tm.construct());
-        if (c.n == 1.) {
+        if (c.transparent()) {
             if (m.value.size) m.value.clear();
         } else
             assemble(m, c, req, s, t, stats, check, cache);
@@ -187,7 +189,7 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
     describe(std::cout, c, p);
     cache.report(std::cout);
     std::cout << ",\"incident_fft_parts\":" << t.ringParts << ",\"outgoing_blas_parts\":" << t.polarParts;
-    const int64_t evaluations = c.n == 1. ? 0 : (int64_t(parts) * p.ni - cache.stats.reads) * p.ph;
+    const int64_t evaluations = c.transparent() ? 0 : (int64_t(parts) * p.ni - cache.stats.reads) * p.ph;
     std::cout << ",\"incident_evaluations\":" << evaluations;
     std::cout << ",\"order_parts\":" << parts << ",\"peak_coefficients\":" << peak;
     if (c.tm.checkLin) std::cout << ",\"input_projection_delta\":" << truncation;

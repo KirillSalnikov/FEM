@@ -18,8 +18,8 @@ inline std::vector<Detector> observationGrid(const Rule& outgoing) {
     return grid;
 }
 inline int tTrace(const Config& c, Device& d, const Shape* s, const std::vector<Light>& inc, const Light* sun,
-                  Buffer<Mode>& data, Transport& trace) {
-    if (c.mesh.present())
+                  TraceRows& data, Transport& trace) {
+    if (c.generalTrace())
         return importedTransport(c, d, s, inc, sun, Level{c.depth, int(inc.size()), c.minFlux, c.minAperture},
                                  data, trace);
     if (c.projected && c.wholeCaps)
@@ -115,7 +115,7 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     times.batch = batch;
     times.slab = slab;
     Fourier<T> transform(d, 2 * p.no);
-    Buffer<Mode> data(d);
+    TraceRows data(d);
     Buffer<Light> sun(d);
     Buffer<Polar<T>> waves(d, cells(int64_t(rows) * slab * p.ph)), partial(d, size_t(nb) * slab);
 #ifdef __CUDACC__
@@ -148,7 +148,8 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
                 throw std::runtime_error("unresolved transport in T-matrix, raise --max-depth");
             accumulate(stats, trace, true);
             FarField far(d, model, data, k, n, c.projected ? trace.lastDirect : 0, c.minAperture,
-                         c.projected && (c.mesh.present() || c.wholeCaps), sun.p, int(c.mesh.screen.size()));
+                         c.projected && (c.generalTrace() || c.wholeCaps), sun.p, int(c.mesh.screen.size()),
+                         data.attenuation.p);
 
             Buffer<int> offsets(d);
 #ifdef __CUDACC__
@@ -176,7 +177,8 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
                 if (!packed) {
                     far.result.resize(n * width);
                     if (d.cpu) {
-                        Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
+                        Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr,
+                                      nullptr,   0,        0,         kH,      far.attenuation};
 #pragma omp parallel for schedule(dynamic, 32)
                         for (int j = 0; j < n * width; ++j) {
                             int t = j / width;

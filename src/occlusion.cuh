@@ -20,13 +20,19 @@ struct PendingCuts {
         resume[n++] = after;
     }
 };
-struct MeshSend {
+template <bool Lossy> struct MeshSend {
     Append out;
     int panel;
     Wave wave;
     double area2;
+    Line* target = nullptr;
+    Line loss{};
     EHD void emit(const Mask& m) const {
-        if (area2 == 0. || m.area() * m.area() >= area2) out.put(panel, wave, m);
+        if (area2 == 0. || m.area() * m.area() >= area2) {
+            int slot = out.put(panel, wave, m);
+            if constexpr (Lossy)
+                if (slot >= 0) target[slot] = loss;
+        }
     }
     EHD void visible(const Shape& model, const Mask& input, int origin, int end, Vec d, bool ice) const {
         const Face& f = model.panels[origin];
@@ -79,13 +85,13 @@ struct MaskedSun {
         if (dot(l.d, f.n) >= -1.e-12) return;
         Mask m;
         m.fullFace(f, model->rims);
-        MeshSend src{direct, i, {l.d, 0., incident(l)}, 0.};
+        MeshSend<false> src{direct, i, {l.d, 0., incident(l)}, 0.};
         src.visible(*model, m, face, -1, -l.d, false);
     }
 };
 // At an interface the outside branch is both a possible escape and a
 // possible source of another illumination. Their masks do not overlap.
-struct MeshInterface {
+template <bool Lossy> struct MeshInterface {
     const Shape* model;
     const Mode* front;
     double* cutoff;
@@ -93,6 +99,9 @@ struct MeshInterface {
     bool direct, last;
     double tau, minFlux, aperture;
     Append exits;
+    const Line* incoming = nullptr;
+    Line* outgoing = nullptr;
+    double minKH = 0.;
     EHD void operator()(int i) const {
         const Mode& m = front[i];
         const int from = m.panel % model->count;
@@ -102,6 +111,7 @@ struct MeshInterface {
         Branch b[2];
         int n = splitMesh(model->panels, model->count, from, m.wave.d, model->n, b, model->bullet,
                           model->mixedTrace);
+        if constexpr (Lossy) absorbingFresnel(f, m.wave.d, model->n, model->kappa, b, n);
         if (n == 1) add(&exits.stats->tir);
         if (!last) dst.bounds = Bounds::of(f, m.support);
         const double area = m.support.area() * f.jacobian();
@@ -109,11 +119,17 @@ struct MeshInterface {
             const auto& ray = b[j];
             if (direct) raiseCutoff(cutoff + m.panel / model->count, tau * ray.F.sq());
             Wave w{ray.d, m.wave.delay + ray.optical, ray.F * m.wave.value};
-            const double power = w.value.sq(), c = dot(w.d, f.n);
+            double power = w.value.sq();
+            const double c = dot(w.d, f.n);
+            if constexpr (Lossy) power *= maxTransmission(incoming[i], m.support, minKH);
             if (!power) continue;
             if (!ray.ice) {
                 double threshold = aperture / f.jacobian();
-                MeshSend send{exits, m.panel, w, threshold * threshold / (power * (1. + c * c))};
+                MeshSend<Lossy> send{exits, m.panel, w, threshold * threshold / (power * (1. + c * c))};
+                if constexpr (Lossy) {
+                    send.target = outgoing;
+                    send.loss = incoming[i];
+                }
                 send.visible(*model, m.support, from, -1, w.d, false);
                 if (f.hull) continue;
             }
@@ -153,7 +169,7 @@ struct SelectTransfers {
         tasks[ice ? k : capacity - 1 - k] = j ? ~key : key;
     }
 };
-template <bool Ice> struct TransferFaces {
+template <bool Ice, bool Lossy> struct TransferFaces {
     const Shape* model;
     const Mode* front;
     const Split* split;
@@ -161,6 +177,8 @@ template <bool Ice> struct TransferFaces {
     const int* counts;
     const int* tasks;
     Append next;
+    const Line* incoming = nullptr;
+    Line* outgoing = nullptr;
     EHD void operator()(int work) const {
         int n = counts[int(Ice)];
         for (unsigned batch = unsigned(work); batch < unsigned(n); batch += unsigned(stride)) {
@@ -181,7 +199,11 @@ template <bool Ice> struct TransferFaces {
                 continue;
             }
             if (target.area() <= 1.e-17) continue;
-            MeshSend send{next, m.panel - from + to, ray.wave, 0.};
+            MeshSend<Lossy> send{next, m.panel - from + to, ray.wave, 0.};
+            if constexpr (Lossy) {
+                send.target = outgoing;
+                send.loss = carryLoss(incoming[i], model->panels[from], g, d, ray.ice ? model->kappa : 0.);
+            }
             if constexpr (Ice)
                 send.emit(target);
             else
@@ -189,12 +211,14 @@ template <bool Ice> struct TransferFaces {
         }
     }
 };
-struct MaskedNext {
+template <bool Lossy> struct MaskedNext {
     const Shape* model;
     int fan;
     const Mode* front;
     const Split* split;
     Append next;
+    const Line* incoming = nullptr;
+    Line* outgoing = nullptr;
     EHD void operator()(int task) const {
         int i = task / fan, to = task % fan;
         const Mode& m = front[i];
@@ -223,16 +247,21 @@ struct MaskedNext {
                 continue;
             }
             if (target.area() <= 1.e-17) continue;
-            MeshSend send{next, m.panel - from + to, ray.wave, 0.};
+            MeshSend<Lossy> send{next, m.panel - from + to, ray.wave, 0.};
+            if constexpr (Lossy) {
+                send.target = outgoing;
+                send.loss = carryLoss(incoming[i], model->panels[from], g, d, ray.ice ? model->kappa : 0.);
+            }
             send.visible(*model, target, to, from, -d, ray.ice);
         }
     }
 };
 // A negative return requests the exact CPU fallback. Neither an overflow
 // nor a truncated queue is allowed to contribute any partial sum.
+template <bool Lossy = false>
 inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, int count, int depth,
                     double tau, Buffer<Mode>& rows, Transport& stats, double flux, double aperture,
-                    int fan = 0) {
+                    int fan = 0, Buffer<Line>* optical = nullptr, double minKH = 0.) {
     if (batch < 1 || count < 1 || batch > INT_MAX / std::max(count, 64) || fan < 0 || fan > count)
         throw std::runtime_error("invalid mesh frontier size, reduce --batch");
     if (!fan) fan = count;
@@ -248,6 +277,9 @@ inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, i
     Buffer<Mode> left(d, initial), right(d, initial);
     Buffer<Mode>* front = &left;
     Buffer<Mode>* next = &right;
+    Buffer<Line> a(d), b(d);
+    Buffer<Line>* inLoss = &a;
+    Buffer<Line>* outLoss = &b;
     Buffer<double> threshold(d, batch);
     threshold.clear();
     Buffer<PrismStats> progress(d, 1);
@@ -268,6 +300,10 @@ inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, i
         if (available <= rows.size) break;
         rows.grow(available, 0);
     }
+    if constexpr (Lossy) {
+        optical->grow(rows.size, 0);
+        optical->clear();
+    }
     stats.lastDirect = available;
     int n = available;
     for (int k = 0; n; ++k) {
@@ -277,16 +313,29 @@ inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, i
         for (;;) {
             progress.clear();
             const auto* input = k ? front->p : rows.p;
-            d.run(n, MeshInterface{s,
-                                   input,
-                                   threshold.p,
-                                   branches.p,
-                                   k == 0,
-                                   k == depth,
-                                   tau,
-                                   flux,
-                                   aperture,
-                                   {rows.p + available, &progress.p->visible, rows.size - available}});
+            const Line* in = nullptr;
+            Line* out = nullptr;
+            Line* emitted = nullptr;
+            if constexpr (Lossy) {
+                optical->grow(rows.size, available);
+                outLoss->grow(next->size, 0);
+                in = k ? inLoss->p : optical->p;
+                out = outLoss->p;
+                emitted = optical->p + available;
+            }
+            d.run(n, MeshInterface<Lossy>{s,
+                                          input,
+                                          threshold.p,
+                                          branches.p,
+                                          k == 0,
+                                          k == depth,
+                                          tau,
+                                          flux,
+                                          aperture,
+                                          {rows.p + available, &progress.p->visible, rows.size - available},
+                                          in,
+                                          emitted,
+                                          minKH});
             if (k < depth && fan < count &&
                 (size_t(n) * fan <= size_t(tasks.size) ||
                  size_t(n) * fan * sizeof(int) * 2 < d.budget - d.reserved)) {
@@ -297,12 +346,14 @@ inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, i
                 d.run(n * fan, SelectTransfers{s, input, branches.p, fan, n * fan, counts.p, tasks.p});
                 Append dst{next->p, &progress.p->footprint, next->size};
                 int stride = n * std::min(fan, 3);
-                d.run(stride,
-                      TransferFaces<true>{s, input, branches.p, stride, n * fan, counts.p, tasks.p, dst});
-                d.run(n, TransferFaces<false>{s, input, branches.p, n, n * fan, counts.p, tasks.p, dst});
+                d.run(stride, TransferFaces<true, Lossy>{s, input, branches.p, stride, n * fan, counts.p,
+                                                         tasks.p, dst, in, out});
+                d.run(n, TransferFaces<false, Lossy>{s, input, branches.p, n, n * fan, counts.p, tasks.p, dst,
+                                                     in, out});
             } else if (k < depth)
                 d.run(n * fan,
-                      MaskedNext{s, fan, input, branches.p, {next->p, &progress.p->footprint, next->size}});
+                      MaskedNext<Lossy>{
+                          s, fan, input, branches.p, {next->p, &progress.p->footprint, next->size}, in, out});
             r = progress.one();
             if (r.footprint.overflow || r.visible.overflow) return -1;
             check_front(r.footprint.regions, 0);
@@ -319,6 +370,7 @@ inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, i
         if (k == depth) stats.remaining += n;
         available += r.visible.regions;
         std::swap(front, next);
+        if constexpr (Lossy) std::swap(inLoss, outLoss);
         n = r.footprint.regions;
     }
     return available;

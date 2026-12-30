@@ -85,6 +85,65 @@ def rosette(*binaries):
         run(binaries[0], *extra, *fixed, fail=True)
 
 
+def absorption(*binaries):
+    # Axial hexagonal column. Side walls have zero projected area.
+    # A finite collection of Fabry-Perot paths gives both poles directly.
+    area = 1.5 * math.sqrt(3) * .35**2
+    radius = (3. * area / (4. * math.pi))**(1. / 3.)
+    for binary in binaries:
+        for index in (complex(1., .01), complex(1.3116, .001), complex(1.3116, 10.)):
+            for depth in (0, 1, 2, 9):
+                meta, _, jones = run(binary, "--mu", 0, "--diameter", .7, "--beta", 0, "--gamma", 0,
+                                    "--ka-list", "3,20", "--ri", index.real, index.imag, "--theta-points", 3,
+                                    "--dimensionless", "--jones", "--depth", depth, "--cutoff", 0)
+                require(meta["kappa"] == index.imag and meta["absorption"] == "integrated",
+                        "extinction metadata")
+                for ka, angle, pp, ip, ps, ips, sp, isp, ss, iss in jones:
+                    if angle == 90:
+                        continue
+                    k = ka / radius
+                    z = cmath.exp(1j * index * k)
+                    a = cmath.exp(-1j * k)
+                    r = (1. - index) / (1. + index)
+                    rr = (r*z)**2
+                    f = 1j * area * k*k / (2.*math.pi)
+                    if angle == 0:
+                        t = (1.-r*r)*z*sum(rr**i for i in range((depth+1)//2))
+                        expected = f * (1.-a*t)
+                    else:
+                        t = (1.-r*r)*z*z*sum(rr**i for i in range(depth//2))
+                        expected = f * a*r*(1.-t)
+                    tol = 1.e-11 * max(1., abs(f))
+                    require(abs(expected-complex(pp, ip)) < tol and
+                            abs(expected-(1 if angle == 0 else -1)*complex(ss, iss)) < tol and
+                            max(map(abs, (ps, ips, sp, isp))) < tol, "absorbing slab poles")
+    options = ["--ka-list", "20,200", "--depth", 4, "--theta-points", 13, "--gamma", 13,
+               "--beta", 42, "--ri", 1.3116, .01, "--jones", "--cutoff", 0]
+    for geometry in (["--mu", .8], ["--obj", "examples/elbow.obj"],
+                     ["--particle", 3, 1.75, 1., "--rosette-joined", "--bullet-operator", "on"]):
+        for model in ("surface", "projected"):
+            common = [*options, *geometry, "--diffraction", model]
+            _, a, x = run(binaries[0], *common)
+            for i, binary in enumerate(binaries):
+                if i:
+                    _, b, y = run(binary, *common)
+                    require(compare(b, a) < 1.e-6 and compare(y, x) < 1.e-6, "loss CPU/GPU")
+                m, b, _ = run(binary, *common, "--absorption", "centroid")
+                require(m["absorption"] == "centroid", "loss metadata")
+                # For this incidence on the orthogonal elbow all visible
+                # exit patches have constant material length.
+                if geometry[0] == "--obj" and model == "projected":
+                    require(compare(a, b) < 1.e-7, "constant loss over projected patch")
+                else:
+                    require(compare(a, b) > 1.e-4, "loss quadrature")
+                _, single, _ = run(binary, "--ka", 200, *common[2:])
+                require(compare(single, a[13:]) < 1.e-6, "loss and size reuse")
+    for args in (["--ri", 1.3, -.01], ["--ri", 1.3, .01, "--precision", "mixed"],
+                 ["--ri", 1.3, .01, "--tir-cycles", "on"], ["--absorption", "centroid"],
+                 ["--absorption", "off"]):
+        run(binaries[0], *args, fail=True)
+
+
 def parallel_incidence(cpu):
     # Exercise the multi-lane path with an uneven final group, including
     # a shared detector, a singleton pole and the host visibility solver.
@@ -902,7 +961,7 @@ def main():
                  ("--caps", "whole"), ("--caps", "unknown"), ("--fullauto", "--orientations", 4), ("--fullauto", "--max-orientations", 15),
                  ("--fullauto", "--rtol", 0.), ("--fullauto", "--ka-list", "7,8"),
                  ("--rtol", .01), ("--precision", "float"), ("--fullauto", "--phi-points", 3),
-                 ("--max-depth", 1), ("--mu", 1), ("--ri", 1.3, .01),
+                 ("--max-depth", 1), ("--mu", 1), ("--ri", 1.3, -.01),
                  ("--ka-list", "1,1"), ("--phi-points", 2, "--jones"),
                  ("--orientations", 2, "--beta", 30), ("--diffraction", "unknown"),
                  ("--particle", 2, 1, .7), ("--theta-range", 180, 90)]:
@@ -954,6 +1013,7 @@ def main():
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
     rosette(*sys.argv[1:])
+    absorption(*sys.argv[1:])
     parallel_incidence(cpu)
     pair_control(*sys.argv[1:])
     depth_probe(*sys.argv[1:])

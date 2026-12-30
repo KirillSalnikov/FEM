@@ -102,6 +102,12 @@ struct Mode {
         support.copy_active(m);
     }
 };
+// The absorption gradients live alongside the modes. For real-index
+// particles this allocates no extra payload on either device.
+struct TraceRows : Buffer<Mode> {
+    Buffer<Line> attenuation;
+    explicit TraceRows(Device& d) : Buffer<Mode>(d), attenuation(d) {}
+};
 struct Progress {
     int regions, candidates, overflow, tir;
 };
@@ -109,14 +115,16 @@ struct Append {
     Mode* rows;
     Progress* stats;
     int cap;
-    EHD void put(int panel, const Wave& wave, const Mask& m, int guide = 0) const {
+    EHD int put(int panel, const Wave& wave, const Mask& m, int guide = 0) const {
         if (m.n > Mask::limit) {
             add(&stats->overflow);
-            return;
+            return -1;
         }
-        if (!m.good()) return;
+        if (!m.good()) return -1;
         int idx = add(&stats->regions);
-        if (idx < cap) rows[idx].set(panel, wave, m, guide);
+        if (idx >= cap) return -1;
+        rows[idx].set(panel, wave, m, guide);
+        return idx;
     }
 };
 struct Start {

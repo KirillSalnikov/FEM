@@ -380,6 +380,7 @@ int main(int argc, char** argv) try {
             argv[k++] = argv[j];
     }
     Config c(k, argv);
+    if(c.kappa>0.)throw std::invalid_argument("the standalone azimuth expansion requires --ri N 0");
     if (c.sizes.size() != 1 || c.sweep || c.tm.enabled || c.azimuths != 1 || c.jones || c.phi != 0.)
         throw std::invalid_argument("specify one incidence without a fixed detector azimuth");
     omp_set_num_threads(1);
@@ -390,7 +391,7 @@ int main(int argc, char** argv) try {
         shape.attach(all.data(), int(c.mesh.panels.size()), c.mesh.req, c.mesh.rims.data());
     }
     Device d(true);
-    Buffer<Mode> data(d);
+    TraceRows data(d);
     Transport t{};
     double kH = c.sizes[0] / shape.req, units = c.dimensionless ? 1. : c.lambda / (2 * pi);
     Light l(c.beta * pi / 180., c.gamma * pi / 180.);

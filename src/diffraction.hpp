@@ -1,6 +1,7 @@
 #pragma once
 #include "mask.hpp"
 #include "optics.hpp"
+#include "loss.hpp"
 
 namespace eik {
 // e^(-i wt). U and V are the projections of kH (n_i d_i - s)
@@ -46,6 +47,37 @@ EHD Z aperture(const Mask& m, double u, double v) {
     }
     return sum * (1. / r2);
 }
+// Integral of an affine Beer factor times the oscillatory carrier.
+// The conjugated complex gradient has positive real squared norm, even
+// when the phase and the damping gradients are equal and perpendicular.
+#ifdef __CUDACC__
+__host__
+    __device__ __noinline__
+#else
+inline
+#endif
+        Z
+        dampedAperture(const Mask& m, double u, double v, Line loss, double kH) {
+    UV o = m.v[0], a = o;
+    double ref = -kH * fmax(0., loss(o)), e = exp(ref);
+    if (loss.a == 0. && loss.b == 0.) return aperture(m, u, v) * e;
+    const Z x{-kH * loss.a, u}, y{-kH * loss.b, v};
+    double r = x.sq() + y.sq();
+    if (r < 1.e-28) return {signed_area(m) * e, 0.};
+    Z sum{}, za{}, ea{e, 0.};
+    for (int i = 1; i <= m.n; ++i) {
+        UV b = i == m.n ? o : m.v[i];
+        Z dz = x * (b.x - o.x) + y * (b.y - o.y);
+        Z zb{fmin(0., ref + dz.r), dz.i};
+        Z eb = cis(zb.i) * exp(zb.r);
+        Z weight = x.conj() * (b.y - a.y) - y.conj() * (b.x - a.x);
+        sum = sum + weight * dampedEdge(za, dz, ea, eb, ref, e);
+        a = b;
+        za = dz;
+        ea = eb;
+    }
+    return sum * (1. / r);
+}
 struct CVec {
     Z x, y, z;
     EHD Z along(Vec e) const { return x * e.x + y * e.y + z * e.z; }
@@ -57,12 +89,18 @@ struct CVec {
 };
 struct Currents {
     CVec jp, js, kp, ks; // J = nu x (Z0 H), K = nu x E, both input polarizations
-    EHD void add(Vec normal, Vec d, double n, Jones wave) {
+    EHD void add(Vec normal, Vec d, double n, Jones wave, double kappa = 0.) {
         const Frame b = frame(d);
         const Vec u = cross(normal, b.p), v = cross(normal, b.s);
         // d x p = s, d x s = -p
-        jp.accumulate(v * n, u * (-n), wave.a, wave.c);
-        js.accumulate(v * n, u * (-n), wave.b, wave.d);
+        if (kappa > 0.) {
+            Jones z = wave * Z{n, kappa};
+            jp.accumulate(v, -u, z.a, z.c);
+            js.accumulate(v, -u, z.b, z.d);
+        } else {
+            jp.accumulate(v * n, u * (-n), wave.a, wave.c);
+            js.accumulate(v * n, u * (-n), wave.b, wave.d);
+        }
         kp.accumulate(u, v, wave.a, wave.c);
         ks.accumulate(u, v, wave.b, wave.d);
     }
@@ -90,8 +128,10 @@ EHD Source source(const Shape& s, int face, const Mask& m, Vec d, Jones a, doubl
     double jac = f.jacobian() * (signed_area(m) < 0. ? -1. : 1.);
     Source r{{}, d * ni, delay, jac, face, id};
     if (count) {
-        r.current.add(f.n, d, ni, a);
-        r.current.add(f.n, b[0].d, ni, b[0].F * a);
+        double kappa = dot(d, f.n) > 0. ? s.kappa : 0.;
+        if (s.kappa > 0.) absorbingFresnel(f, d, s.n, s.kappa, b, count);
+        r.current.add(f.n, d, ni, a, kappa);
+        r.current.add(f.n, b[0].d, ni, b[0].F * a, kappa);
     }
     return r;
 }
@@ -111,14 +151,16 @@ struct Detector {
         return (a * Jones{{cp, 0}, {-sp, 0}, {sp, 0}, {cp, 0}}) * Z{0., kH * kH / (4. * pi)};
     }
 };
-EHD Jones radiate(const Face& f, const Mask& m, const Source& a, const Detector& out, double kH) {
+EHD Jones radiate(const Face& f, const Mask& m, const Source& a, const Detector& out, double kH,
+                  const Line* loss = nullptr) {
     Vec q = a.carrier - out.d;
     // The projected incident silhouette lies in the central plane d.x=0.
     if (a.shadow) q = q - a.carrier * dot(q, a.carrier);
     double u = kH * dot(q, f.u), v = kH * dot(q, f.v);
     Vec x = f.point(m.v[0].x, m.v[0].y);
     Z phase = cis(kH * (a.delay + dot(q, x)));
-    return a.current.project(out.axes) * (phase * aperture(m, u, v) * a.jac);
+    Z integral = loss ? dampedAperture(m, u, v, *loss, kH) : aperture(m, u, v);
+    return a.current.project(out.axes) * (phase * integral * a.jac);
 }
 
 // Stokes order (I,Q,U,V), U = -2 Re(Ep Es*), V = 2 Im(Ep Es*).

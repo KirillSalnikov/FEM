@@ -10,6 +10,8 @@ namespace eik {
 inline std::string runIdentity(const Config& c) {
     std::ostringstream s;
     s << (c.restore ? "FEM-ML-3" : "FEM-ML-2");
+    if (c.kappa > 0.)
+        s << "-loss1-" << std::setprecision(17) << c.kappa << '-' << c.centroidAbsorption << '-';
     if (!c.useSymmetry) s << "-sphere";
     if (c.mesh.present()) {
         // Removing intermediate partitions in clear segments can alter

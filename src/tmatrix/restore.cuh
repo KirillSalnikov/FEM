@@ -66,6 +66,13 @@ class Stored {
         c.sizes.assign(1, number(field("ka")));
         c.lambda = number(field("wavelength_um"));
         c.n = number(field("index"));
+        c.kappa = fields.count("kappa") ? number(field("kappa")) : 0.;
+        require(c.kappa >= 0. && std::isfinite(c.kappa * c.kappa * c.kappa * c.kappa));
+        if (c.kappa > 0.) {
+            const auto& mode = field("absorption");
+            require(mode == "\"centroid\"" || mode == "\"integrated\"");
+            c.centroidAbsorption = mode == "\"centroid\"";
+        }
         require(c.sizes.front() > 0 && c.lambda > 0 && c.n > 0);
         c.tm.lin = integer(field("lin"), 1, 2048);
         c.tm.lout = integer(field("lout"), 1, 512);
@@ -168,8 +175,10 @@ int replay(std::istream& in, const Config& c, const Plan& plan, int bytes, Clock
     std::cout << std::setprecision(17) << "{\"backend\":\"" << (d.cpu ? "cpu" : "cuda")
               << "\",\"format\":\"FEM-T1\",";
     plan.report(std::cout);
+    if (c.kappa > 0.)
+        std::cout << ",\"absorption\":\"" << (c.centroidAbsorption ? "centroid" : "integrated") << "\"";
     std::cout << ",\"loaded\":1,\"constructed\":0,\"averaged\":1,\"saved\":0,\"ka\":" << c.sizes.front()
-              << ",\"wavelength_um\":" << c.lambda << ",\"index\":" << c.n
+              << ",\"wavelength_um\":" << c.lambda << ",\"index\":" << c.n << ",\"kappa\":" << c.kappa
               << ",\"coefficient_bytes\":" << bytes << ",\"working_coefficient_bytes\":" << sizeof(Complex<T>)
               << ",\"dimensionless\":" << int(c.dimensionless) << ",\"theta_points\":" << c.theta.size()
               << ",\"mean_slab\":" << t.meanSlab << ",\"peak_buffers_MiB\":" << double(d.peak) / 1048576.

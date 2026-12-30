@@ -114,11 +114,13 @@ struct Radiation {
     Jones* result;
     int width, stride;
     double kH;
+    const Line* attenuation = nullptr;
     EHD Jones integrate(int first, int end, const Detector& det) const {
         Jones sum{};
         for (int i = first; i < end; ++i) {
             const auto& a = sources[i];
-            sum = sum + radiate(shape->facet(a.face), rows[a.index].support, a, det, kH);
+            sum = sum + radiate(shape->facet(a.face), rows[a.index].support, a, det, kH,
+                                attenuation && !a.shadow ? attenuation + a.index : nullptr);
         }
         return sum;
     }
@@ -156,6 +158,7 @@ struct FarField {
     Device& d;
     const Shape* shape;
     const Mode* rows;
+    const Line* attenuation;
     std::vector<int> begin;
     Buffer<Source> src;
     Buffer<Tile> tiles;
@@ -169,8 +172,9 @@ struct FarField {
     bool clearResult = false;
     FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount,
              double minAperture = 0., bool projectedPrefix = false, const Light* sun = nullptr,
-             int screenCount = 0)
-        : d(dev), shape(s), rows(data.p), begin(batch + 1), src(dev), tiles(dev), det(dev), result(dev) {
+             int screenCount = 0, const Line* loss = nullptr)
+        : d(dev), shape(s), rows(data.p), attenuation(loss), begin(batch + 1), src(dev), tiles(dev), det(dev),
+          result(dev) {
 #ifdef __CUDACC__
         apertures = shadowCount > 0;
 #endif
@@ -249,14 +253,14 @@ struct FarField {
         (void)mixed;
 #endif
         d.run(tiles.size * stride,
-              Radiation{shape, rows, src.p, tiles.p, det.p, result.p, width, stride, kH});
+              Radiation{shape, rows, src.p, tiles.p, det.p, result.p, width, stride, kH, attenuation});
     }
     void evaluate(const std::vector<Detector>& obs, int width, double kH, std::vector<Jones>& values,
                   bool mixed = false) {
         const int n = int(obs.size());
         values.resize(n);
         int stride = (width + 31) / 32 * 32;
-        Radiation job{shape, rows, src.p, tiles.p, nullptr, nullptr, width, stride, kH};
+        Radiation job{shape, rows, src.p, tiles.p, nullptr, nullptr, width, stride, kH, attenuation};
         if (d.cpu) {
 #pragma omp parallel for schedule(dynamic, 4)
             for (int j = 0; j < n; ++j) {
