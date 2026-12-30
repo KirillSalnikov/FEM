@@ -63,6 +63,15 @@ struct Screen {
         m.support.full(1);
     }
 };
+struct BucketDepth {
+    Mode* data;
+    int stride;
+    DepthGroups groups;
+    EHD void operator()(int i) const {
+        auto& m = data[i];
+        if (m.panel >= 0) m.panel += stride * groups.index(i, m.pilot);
+    }
+};
 struct Histogram {
     const Shape* model;
     const Mode* mode;
@@ -172,7 +181,8 @@ struct FarField {
     bool clearResult = false;
     FarField(Device& dev, const Shape* s, Buffer<Mode>& data, int n, int batch, int shadowCount,
              double minAperture = 0., bool projectedPrefix = false, const Light* sun = nullptr,
-             int screenCount = 0, const Line* loss = nullptr)
+             int screenCount = 0, const Line* loss = nullptr, const DepthGroups& groups = {},
+             int faceCount = faces)
         : d(dev), shape(s), rows(data.p), attenuation(loss), begin(batch + 1), src(dev), tiles(dev), det(dev),
           result(dev) {
 #ifdef __CUDACC__
@@ -197,6 +207,15 @@ struct FarField {
             d.run(n, Project{s, data.p, n, shadowCount, errors.p, minAperture});
             if (errors.one()) throw std::runtime_error("projected patch exceeds vertex capacity");
             n += shadowCount;
+        }
+        if (groups.count > 1) {
+            // The screen, if any, was appended after the physical rows.
+            // Its pose labels already place it in the first group.
+            if (batch > INT_MAX / groups.count || batch * groups.count > INT_MAX / faceCount)
+                throw std::runtime_error("depth groups exceed the index range, reduce --batch");
+            d.run(physical, BucketDepth{data.p, faceCount * batch, groups});
+            batch *= groups.count;
+            begin.resize(batch + 1);
         }
         Buffer<int> cursor(d, batch);
         cursor.clear();

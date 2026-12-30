@@ -184,24 +184,52 @@ def depth_probe(*binaries):
             require(info["depth_checked"] and not info["depth_passed"] and
                     info["depth_status"] == "unresolved", "ignored depth probe")
             require(info["depth_cap"] == 4 and info["depth_max_checked"] == 12 and
-                    info["depth_seed"] != info["seed"] and info["depth_traced"] == 3*4*8,
+                    info["depth_seed"] != info["seed"] and info["depth_mode"] == "shared" and
+                    info["depth_traced"] == 4*8,
                     "paired incidence counts or seed")
             require(info["traced"] == base["traced"] and compare(table(out), before) < 1e-8,
                     "depth verification changed the base result")
             with out.with_name("verified_depth.csv").open() as stream:
                 rows = list(csv.DictReader(stream))
+            require(info["depth_comparisons"] == 3 and info["depth_candidate"] is None,
+                    "an unverified tail must not suggest convergence")
             require(len(rows) == 6 and
                     {(x["from_depth"], x["to_depth"]) for x in rows} == {("4","5"),("4","12"),("5","12")},
                     "missing near or far comparison")
             worst = max(float(r["upper"]) for r in rows)
             require(math.isclose(worst, info["depth_upper"], rel_tol=1e-12), "wrong upper bound")
+            ref = subprocess.run(cmd + ["--depth-mode", "replay"], capture_output=True, text=True)
+            require(ref.returncode == 4, "depth replay changed the exit code " + ref.stderr)
+            repeated = json.loads(ref.stdout)
+            require(repeated["depth_mode"] == "replay" and repeated["depth_traced"] == 3*4*8,
+                    "depth replay must trace each depth separately")
+            with out.with_name("verified_depth.csv").open() as stream:
+                replay = list(csv.DictReader(stream))
+            require(len(replay) == len(rows) and all(
+                    all(x[k] == y[k] for k in ["from_depth", "to_depth", "theta_deg", "passed"]) and
+                    all(abs(float(x[k])-float(y[k])) < 2e-8 for k in ["abs_change","paired95","upper"])
+                    for x, y in zip(rows, replay)), "shared and replayed depths disagree")
+            grid = cmd.copy()
+            grid[grid.index("auto")] = "sweep"
+            action = subprocess.run(grid, capture_output=True, text=True)
+            require(action.returncode==4, "depth sweep must respect the tight tolerance " + action.stderr)
+            swept = json.loads(action.stdout)
+            require(swept["depth_max_checked"] == 16 and swept["depth_comparisons"] == 36 and
+                    swept["depth_traced"] == 32, "depth sweep did not share the full trace")
+            with out.with_name("verified_depth_profile.csv").open() as stream:
+                profile = list(csv.DictReader(stream))
+            require(len(profile)==8 and profile[-1]["supported"]=="0" and
+                    math.isclose(swept["depth_upper"],float(profile[0]["upper"]),rel_tol=1e-12),
+                    "invalid depth profile")
             if j == 0:
                 reference = worst
             else:
                 require(abs(worst-reference) < 2e-7, "depth checks CPU/CUDA")
         for extra in [("--depth-check", "5"), ("--depth-check", "4,10"),
                       ("--depth-check", "6,5"), ("--depth-check", "auto", "--depth-samples", 3),
-                      ("--depth-rtol", .1)]:
+                      ("--depth-rtol", .1), ("--depth-mode", "replay"),
+                      ("--depth-check", "auto", "--depth-mode", "unknown"),
+                      ("--depth-check", "auto", "--depth-mode", "shared", "--sampling", "beams")]:
             run(binaries[0], *common, *extra, fail=True)
         run(binaries[0], "--ka", 200, "--depth-check", "auto", fail=True)
 

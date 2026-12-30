@@ -369,6 +369,7 @@ inline int occluded(Device& d, const Shape* s, const Light* lights, int batch, i
         stats.tir += r.visible.tir;
         if (k == depth) stats.remaining += n;
         available += r.visible.regions;
+        stats.groups.close(k, available);
         std::swap(front, next);
         if constexpr (Lossy) std::swap(inLoss, outLoss);
         n = r.footprint.regions;

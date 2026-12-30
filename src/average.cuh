@@ -296,6 +296,25 @@ template <bool mirror, int angular> struct ApertureAverage {
 #endif
     }
 };
+// The same detector samples every incremental group. Sum complex
+// amplitudes first, including all interference with earlier groups.
+struct CopyDepthView {
+    Detector* det;
+    int pitch;
+    EHD void operator()(int i) const { det[pitch + i] = det[i % pitch]; }
+};
+struct CoherentPrefix {
+    Jones* data;
+    int pitch, groups;
+    EHD void operator()(int i) const {
+        Jones field = data[i];
+        for (int j = 1; j < groups; ++j) {
+            int k = i + j * pitch;
+            field = field + data[k];
+            data[k] = field;
+        }
+    }
+};
 struct DeviceAverage {
     Device& d;
     Buffer<double2> azimuth;
@@ -306,7 +325,8 @@ struct DeviceAverage {
     }
     void integrate(FarField& far, const Light* sun, const std::vector<Rotation>& rot,
                    const std::vector<View>& views, int nout, double kH, double units, bool mixed,
-                   Mueller* out, AzimuthProposal prop = {}, bool mirror = true, bool beamMode = false) const {
+                   Mueller* out, AzimuthProposal prop = {}, bool mirror = true, bool beamMode = false,
+                   int groups = 1, int pitch = 0) const {
         const int count = int(rot.size()), nphi = azimuth.size;
         Buffer<Rotation> poses(d, count);
         poses.set(rot.data());
@@ -320,8 +340,8 @@ struct DeviceAverage {
         int maxPatches = 0;
         for (int u = 0; u < count; ++u) maxPatches = std::max(maxPatches, far.begin[u + 1] - far.begin[u]);
         const int bulk = (1 << 24) / count / nphi;
-        if (mixed && far.apertures && (nphi & 31) == 0 && nphi <= 512 && (maxPatches <= 256 || beamMode) &&
-            bulk > 0) {
+        if (groups == 1 && mixed && far.apertures && (nphi & 31) == 0 && nphi <= 512 &&
+            (maxPatches <= 256 || beamMode) && bulk > 0) {
             far.preparePacked(kH);
             Buffer<int> offsets(d, count + 1);
             offsets.set(far.begin.data());
@@ -362,13 +382,13 @@ struct DeviceAverage {
             return;
         }
         // Bound both the scratch space and the number of tile jobs.
-        const int maxwidth = std::min((1 << 20) / count, (INT_MAX / far.tiles.size / 32) * 32);
+        const int maxwidth = std::min((1 << 20) / count / groups, (INT_MAX / far.tiles.size / 32) * 32);
         if (!maxwidth) throw std::runtime_error("too many detector tiles, reduce --batch");
         const int chunk = std::min(nphi, maxwidth);
         int span = std::min(maxwidth / chunk, int(views.size()));
-        far.det.resize(count * span * chunk);
+        far.det.resize(count * span * chunk * groups);
         Buffer<double> weights(d, prop.kH ? count * span * chunk : 0);
-        far.result.resize(count * span * chunk);
+        far.result.resize(count * span * chunk * groups);
         Buffer<AzimuthProposal::Distribution> distributions(d, prop.kH && chunk >= 16 ? count * span : 0);
         const double scale = kH * kH / (4. * pi) * units;
         for (int offset = 0; offset < (int)views.size(); offset += span) {
@@ -381,15 +401,21 @@ struct DeviceAverage {
                     d.run(nt * count, BuildDistribution{v, poses.p, sun, nt, prop, distributions.p});
                 d.run(count * w, Detectors{v, poses.p, sun, azimuth.p + p, w, np, far.det.p, prop, weights.p,
                                            distributions.p, p, nphi, mixed});
+                if (groups > 1) d.run((groups - 1) * count * w, CopyDepthView{far.det.p, count * w});
                 far.launch(w, kH, mixed);
-                if (mirror)
-                    d.run(count * nt * 32,
-                          ReduceMueller<true>{mixed, far.result.p, v, poses.p, far.det.p, out, np, nt, nout,
-                                              sun, scale * scale / nphi, weights.p});
-                else
-                    d.run(count * nt * 32,
-                          ReduceMueller<false>{mixed, far.result.p, v, poses.p, far.det.p, out, np, nt, nout,
-                                               sun, scale * scale / nphi, weights.p});
+                if (groups > 1) d.run(count * w, CoherentPrefix{far.result.p, count * w, groups});
+                for (int g = 0; g < groups; ++g) {
+                    if (mirror)
+                        d.run(count * nt * 32,
+                              ReduceMueller<true>{mixed, far.result.p + g * count * w, v, poses.p, far.det.p,
+                                                  out + g * pitch, np, nt, nout, sun, scale * scale / nphi,
+                                                  weights.p});
+                    else
+                        d.run(count * nt * 32,
+                              ReduceMueller<false>{mixed, far.result.p + g * count * w, v, poses.p, far.det.p,
+                                                   out + g * pitch, np, nt, nout, sun, scale * scale / nphi,
+                                                   weights.p});
+                }
             }
         }
         d.sync();

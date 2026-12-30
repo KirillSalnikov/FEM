@@ -40,4 +40,31 @@ struct DepthTrial {
     int from, to;
     std::vector<DepthContrast> rows;
 };
+// Require the entire remaining tail to be consistent, not just
+// the two values nearest to the proposed cut. A suggestion is never
+// an acceptance of a diagram computed at a shallower depth.
+struct DepthTail {
+    int depth, farther;
+    double upper;
+    int from, to;
+    bool supported(int last) const { return farther >= 2 && last >= depth + std::max(2, (depth + 1) / 2); }
+    static std::vector<DepthTail> bounds(const std::vector<int>& grid,
+                                         const std::vector<DepthTrial>& trials) {
+        std::vector<DepthTail> out;
+        for (size_t i = 0; i + 1 < grid.size(); ++i) {
+            DepthTail q{grid[i], int(grid.size() - i - 1), 0., grid[i], grid[i + 1]};
+            for (const auto& t : trials)
+                if (t.from >= q.depth) {
+                    for (const auto& e : t.rows)
+                        if (e.bound() > q.upper) {
+                            q.upper = e.bound();
+                            q.from = t.from;
+                            q.to = t.to;
+                        }
+                }
+            out.push_back(q);
+        }
+        return out;
+    }
+};
 } // namespace eik

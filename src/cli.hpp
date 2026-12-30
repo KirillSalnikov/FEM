@@ -65,7 +65,8 @@ Transition matrix (one size, default projected, depth 8)
 
 Isotropic orientation integration (one size, default projected, depth 24)
   --fullauto               adapt sample counts for each requested theta
-  --depth-check auto|D1,D2  independent paired check above a fixed depth D
+  --depth-check auto|sweep|D1,D2   compare two, eight or specified depths above D
+  --depth-mode auto|shared|replay   reuse each depth prefix unless beam-guided (auto)
                             (auto: about 1.25 D and 2 D, at least D+8)
   --depth-samples N         paired incidences per shift (default 128, dyadic)
   --depth-rtol R            depth tolerance as a fraction of M11 (default --rtol)
@@ -174,6 +175,8 @@ struct Config {
     bool adaptive = false, saveReplicas = false, focus = false;
     int maxSamples = 131072, lowDepth = 4, minRestored = 0;
     int pairBins = 0, pairDepth = -1, pairFineDepth = -1;
+    std::string depthMode = "auto";
+    bool shareDepth() const { return depthMode == "shared" || (depthMode == "auto" && !beamFocus); }
     int depthSamples = 128;
     std::vector<int> depthChecks;
     double depthTolerance = 0.;
@@ -444,6 +447,11 @@ struct Config {
                 explicitDepth = true;
                 automatic = v == "auto" && k == "--depth";
                 if (!automatic) depth = integer(v, 0, 8192);
+            } else if (k == "--depth-mode") {
+                depthMode = next();
+                if (depthMode != "auto" && depthMode != "replay" && depthMode != "shared")
+                    throw std::invalid_argument("expected --depth-mode auto, replay or shared");
+                depthParams = true;
             } else if (k == "--depth-check") {
                 mlSetting = true;
                 depthProbe = next();
@@ -730,6 +738,8 @@ struct Config {
         if (!explicitCutoff && sweep) tau = 1.e-7;
         if (!cpu && threads) throw std::invalid_argument("--threads requires --backend cpu");
         if (particle && ratio) throw std::invalid_argument("choose --particle or --diameter and --mu");
+        if (beamFocus && depthMode == "shared")
+            throw std::invalid_argument("beam-guided sampling requires --depth-mode replay");
         if (depthParams && depthProbe.empty())
             throw std::invalid_argument("depth sampling settings require --depth-check");
         if (!depthProbe.empty()) {
@@ -739,6 +749,12 @@ struct Config {
             if (!explicitDepthTolerance) depthTolerance = target;
             if (depthProbe == "auto") {
                 depthChecks = {depth + std::max(1, (depth + 3) / 4), std::max(depth + 8, 2 * depth)};
+            } else if (depthProbe == "sweep") {
+                int last = depth;
+                for (int numerator : {1, 2, 3, 4, 8, 12, 20, 36}) {
+                    last = std::max(last + 1, depth + (numerator * depth + 11) / 12);
+                    depthChecks.push_back(last);
+                }
             } else {
                 for (size_t pos = 0;;) {
                     const auto end = depthProbe.find(',', pos);

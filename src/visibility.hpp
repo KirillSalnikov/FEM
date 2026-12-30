@@ -159,6 +159,7 @@ struct MeshTrace {
             next.clear();
             if constexpr (Lossy) pending.clear();
             for (auto& mode : front) {
+                if constexpr (!Record) mode.pilot = level;
                 const int from = mode.panel - start;
                 const auto& f = mesh.panels[from];
                 const auto& m = mode.support;
@@ -286,6 +287,7 @@ inline int traceMesh(const Mesh& mesh, double index, const std::vector<Light>& s
     if (projected)
         for (const auto& t : traces) out.insert(out.end(), t.direct.begin(), t.direct.end());
     stats.lastDirect = int(out.size());
+    stats.groups.tagged = true;
     for (const auto& t : traces) out.insert(out.end(), t.output.begin(), t.output.end());
     if (kappa > 0.) {
         std::vector<Line> opticalDepth(stats.lastDirect);

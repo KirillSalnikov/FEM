@@ -263,7 +263,8 @@ inline int prism(Device& d, const Shape* s, const Light* lights, int batch, int 
     const int step = cycles > 0 || (cycles < 0 && d.cpu) ? (d.cpu ? 8 : 2) : 0;
     const int start = std::max(guide.depth + 1, 24);
     for (int level = 0; count; level++) {
-        const bool fuse = step > 1 && level >= start && !imported && depth >= start + 6;
+        const bool fuse =
+            t.groups.count == 1 && step > 1 && level >= start && !imported && depth >= start + 6;
         // Repeat the current layer if either buffer is too small.
         // On retry only completed output and the current input are live.
         PrismStats r;
@@ -312,6 +313,7 @@ inline int prism(Device& d, const Shape* s, const Light* lights, int batch, int 
         else if (level == depth)
             t.remaining += count;
         available += r.visible.regions;
+        t.groups.close(level, available);
         std::swap(front, next);
         count = r.footprint.regions;
     }

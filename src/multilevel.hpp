@@ -63,12 +63,14 @@ inline int importedTransport(const Config& c, Device& d, const Shape* s, const s
         };
         if (c.projected && !d.cpu) {
             Transport attempt;
+            attempt.groups = stats.groups;
             int n = occluded<true>(d, s, sun, int(lights.size()), int(mesh.panels.size()), level.depth, c.tau,
                                    data, attempt, level.flux, level.aperture, mesh.transferFan(),
                                    &data.attenuation, minKH);
             if (n >= 0) {
                 accumulate(stats, attempt, true);
                 stats.lastDirect = attempt.lastDirect;
+                stats.groups = attempt.groups;
                 return finish(n);
             }
             ++stats.fallbackBatches;
@@ -81,12 +83,14 @@ inline int importedTransport(const Config& c, Device& d, const Shape* s, const s
                            level.aperture, int(c.mesh.panels.size()), pilot(c));
     if (c.projected && !d.cpu) {
         Transport attempt;
+        attempt.groups = stats.groups;
         int fan = c.mesh.transferFan();
         int n = occluded(d, s, sun, int(lights.size()), int(c.mesh.panels.size()), level.depth, c.tau, data,
                          attempt, level.flux, level.aperture, fan);
         if (n >= 0) {
             accumulate(stats, attempt, true);
             stats.lastDirect = attempt.lastDirect;
+            stats.groups = attempt.groups;
             return n;
         }
         ++stats.fallbackBatches;
@@ -107,8 +111,15 @@ class Integrator {
     Lattice lattice;
     AzimuthProposal azimuth;
     PairControl pairs, finePairs;
+    // Present only during a paired depth check. The first cumulative
+    // field uses rows. Subsequent depths each get one additional table.
+    std::vector<std::vector<Record>> depthRows;
+    int groups() const { return 1 + int(depthRows.size()); }
+    int panelCount() const { return c.mesh.present() ? int(c.mesh.panels.size()) : faces; }
     bool usePrism() const { return c.wholeCaps && c.projected; }
     MirrorControl mirror(int level, int i, std::vector<MirrorFacet>& facets) const {
+        // All additive controls cancel between identical check samples.
+        if (groups() > 1) return {};
         if (level > 0 && !finePairs.controls.empty()) return finePairs.controls[i];
         if (!pairs.controls.empty()) return pairs.controls[i];
         if (c.mirrorControl && c.mesh.present())
@@ -134,6 +145,7 @@ class Integrator {
     int transport(Device& target, const Level& level, const std::vector<Light>& lights, const Light* sun,
                   TraceRows& result, Transport& block, int cycles, bool fine) const {
         int count = int(lights.size());
+        if (groups() > 1) block.groups.start(c.depth, c.depthChecks);
         int n = c.generalTrace() ? importedTransport(c, target, model, lights, sun, level, result, block)
                 : usePrism() ? prism(target, model, sun, count, level.depth, c.tau, result, block, level.flux,
                                      level.aperture, faces, pilot(c), cycles)
@@ -144,8 +156,8 @@ class Integrator {
         return n;
     }
     // Build the azimuth CDF once per (incidence, detector ring).
-    void hostRay(const Radiation& job, int first, int end, const Light& sun, const Rotation& rot,
-                 const MirrorControl& cv, double deg, Mueller& dest) const {
+    void hostRay(const Radiation& job, const int* offsets, int poses, const Light& sun, const Rotation& rot,
+                 const MirrorControl& cv, double deg, Mueller* dest, int pitch) const {
         const double scale = kH * kH / (4. * pi) * units;
         int nphi = deg == 0. || deg == 180. ? 1 : c.azimuths;
         double theta = deg * pi / 180., ct = cos(theta), st = sin(theta), offset = atan2(rot.s, rot.c);
@@ -157,12 +169,15 @@ class Integrator {
             double w = c.prismFocus ? distribution.draw(.5 + atan2(sp, cp) / (2. * pi), cp, sp) : 1.;
             Vec u = sun.axes.p * cp + sun.axes.s * sp, v = sun.axes.s * cp - sun.axes.p * sp;
             Detector det{sun.d * ct + u * st, {u * ct - sun.d * st, v}, cp, sp};
-            Jones a = job.integrate(first, end, det);
-            auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
-            if (cv.gain > 0.) cv.remove(m, sun.d, det.d, scale * scale);
-            for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * (rot.weight * w) / nphi;
+            Jones a{};
+            for (int g = 0; g < groups(); ++g) {
+                a = a + job.integrate(offsets[g * poses], offsets[g * poses + 1], det);
+                auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
+                if (cv.gain > 0.) cv.remove(m, sun.d, det.d, scale * scale);
+                for (int e = 0; e < 16; ++e) dest[g * pitch].m[e] += m.m[e] * (rot.weight * w) / nphi;
+            }
         }
-        if (cv.gain > 0.) cv.restore(dest, scale * scale);
+        if (cv.gain > 0.) cv.restore(*dest, scale * scale);
     }
     void integrateHost(int level, const FarField& far, const std::vector<int>& ids,
                        const std::vector<Light>& sun, const std::vector<Rotation>& rot, Mueller* sums) const {
@@ -173,8 +188,8 @@ class Integrator {
             std::vector<MirrorFacet> facets;
             auto cv = mirror(level, ids[j], facets);
             for (size_t i = 0; i < sun.size(); ++i)
-                hostRay(job, far.begin[i], far.begin[i + 1], sun[i], rot[i], cv, c.theta[ids[j]],
-                        sums[rot[i].replica * nt + j]);
+                hostRay(job, far.begin.data() + i, int(sun.size()), sun[i], rot[i], cv, c.theta[ids[j]],
+                        sums + rot[i].replica * nt + j, shifts * nt);
         }
     }
     struct Lane {
@@ -212,7 +227,7 @@ class Integrator {
         std::vector<std::vector<MirrorFacet>> facets(nt);
         for (int j = 0; j < nt; ++j) controls[j] = mirror(id, ids[j], facets[j]);
         const int threads = std::min(lanes, omp_get_max_threads());
-        Buffer<Mueller> partial(d, nt * lanes);
+        Buffer<Mueller> partial(d, nt * lanes * groups());
         std::vector<Lane> lane(lanes);
         for (auto& a : lane) a.host.budget = (d.budget - d.reserved) / lanes;
         std::vector<int> order(lanes);
@@ -235,26 +250,29 @@ class Integrator {
                 a.far = std::make_unique<FarField>(
                     a.host, model, a.data, a.size, 1, c.projected ? a.tr.lastDirect : 0, level.aperture,
                     usePrism() || (c.generalTrace() && c.projected), a.sun.data(), int(c.mesh.screen.size()),
-                    a.data.attenuation.p);
+                    a.data.attenuation.p, a.tr.groups, panelCount());
             });
             times.prepare += ms(start);
             start = Clock::now();
             std::iota(order.begin(), order.begin() + n, 0);
             std::sort(order.begin(), order.begin() + n,
-                      [&](int a, int b) { return lane[a].far->begin[1] > lane[b].far->begin[1]; });
+                      [&](int a, int b) { return lane[a].far->begin.back() > lane[b].far->begin.back(); });
             distribute(n * nt, threads, [&](int k) {
                 int j = k % nt, i = order[k / nt];
                 auto& a = lane[i];
                 const auto& f = *a.far;
                 Radiation job{f.shape, f.rows, f.src.p, nullptr, nullptr, nullptr, 0, 0, kH, f.attenuation};
-                Mueller sum{};
-                hostRay(job, f.begin[0], f.begin[1], a.sun[0], a.rot, controls[j], c.theta[ids[j]], sum);
-                partial.p[i * nt + j] = sum;
+                Mueller* sum = partial.p + (i * nt + j) * groups();
+                for (int g = 0; g < groups(); ++g) sum[g] = {};
+                hostRay(job, f.begin.data(), 1, a.sun[0], a.rot, controls[j], c.theta[ids[j]], sum, 1);
             });
             for (int i = 0; i < n; ++i) {
                 for (int j = 0; j < nt; ++j) {
-                    auto& dst = sums[lane[i].rot.replica * nt + j];
-                    for (int e = 0; e < 16; ++e) dst.m[e] += partial.p[i * nt + j].m[e];
+                    for (int g = 0; g < groups(); ++g) {
+                        auto& dst = sums[(g * shifts + lane[i].rot.replica) * nt + j];
+                        auto& src = partial.p[(i * nt + j) * groups() + g];
+                        for (int e = 0; e < 16; ++e) dst.m[e] += src.m[e];
+                    }
                 }
                 lane[i].far.reset();
             }
@@ -311,7 +329,7 @@ class Integrator {
             start = Clock::now();
             FarField far(d, model, data, n, count, c.projected ? block.lastDirect : 0, level.aperture,
                          usePrism() || (c.generalTrace() && c.projected), sun.p, int(c.mesh.screen.size()),
-                         data.attenuation.p);
+                         data.attenuation.p, block.groups, panelCount());
             d.sync();
             times.prepare += ms(start);
             start = Clock::now();
@@ -323,7 +341,7 @@ class Integrator {
                 bool pole = nt == 1 && (c.theta[ids.front()] == 0. || c.theta[ids.front()] == 180.);
                 DeviceAverage avg(d, pole ? 1 : c.azimuths);
                 avg.integrate(far, sun.p, rot, views, nt, kH, units, c.mixed, sums.p, azimuth,
-                              c.domain.mirror, c.beamFocus);
+                              c.domain.mirror, c.beamFocus, groups(), nt * shifts);
             }
 #endif
             times.diffraction += ms(start);
@@ -342,7 +360,7 @@ class Integrator {
         int cycles = c.tirCycles < 0 ? int(d.cpu || back || cone) : c.tirCycles;
         const bool fine = id == (c.restore ? 3 : 2);
         int nt = int(ids.size());
-        Buffer<Mueller> sums(d, nt * shifts);
+        Buffer<Mueller> sums(d, nt * shifts * groups());
         sums.clear();
         int lanes = parallelCount((end - first) * shifts, nt, level);
         if (lanes > 1)
@@ -351,8 +369,12 @@ class Integrator {
             integrateBatches(rule, id, first, end, ids, cycles, fine, sums);
         std::vector<Mueller> result(sums.size);
         sums.get(result.data(), sums.size);
-        for (int j = 0; j < nt; ++j)
-            rows[ids[j]].append(id, end, result.data() + j, nt, c.theta[ids[j]], c.domain.mirror);
+        for (int g = 0; g < groups(); ++g) {
+            auto& target = g ? depthRows[g - 1] : rows;
+            for (int j = 0; j < nt; ++j)
+                target[ids[j]].append(id, end, result.data() + g * nt * shifts + j, nt, c.theta[ids[j]],
+                                      c.domain.mirror);
+        }
     }
     void fill(int id, const std::vector<Counts>& target) {
         // Use the smallest fine prefix first so that every subsequent
@@ -668,6 +690,8 @@ class Integrator {
         }
     }
     std::vector<DepthTrial> depthTrials;
+    std::vector<DepthTail> tails;
+    int depthCandidate = -1;
     double depthWorst = 0., depthMs = 0.;
     long long checkedIncidences = 0;
     unsigned checkSeed() const { return unsigned(c.seed) ^ 0x40000000u; }
@@ -690,8 +714,9 @@ class Integrator {
                           c.mbsLattice, c.extendedLattice, c.domain, c.owen);
         const int n = c.depthSamples;
         std::vector<Counts> targets(baseline.size(), Counts{n, n, n, n});
-        std::vector<Replicas> first, last;
-        int previous = c.depth;
+        std::vector<std::vector<Replicas>> samplesByDepth;
+        std::vector<int> grid{c.depth};
+        grid.insert(grid.end(), c.depthChecks.begin(), c.depthChecks.end());
         auto compare = [&](int from, int to, const std::vector<Replicas>& x, const std::vector<Replicas>& y) {
             DepthTrial test{from, to, {}};
             double error = 0.;
@@ -717,16 +742,34 @@ class Integrator {
             for (const auto& row : rows) samples.push_back(row.prefix[id].at(n));
             return samples;
         };
-        first = evaluate(c.depth);
+        if (c.shareDepth()) depthRows.resize(c.depthChecks.size(), std::vector<Record>(baseline.size()));
+        samplesByDepth.push_back(evaluate(c.shareDepth() ? c.depthChecks.back() : c.depth));
+        int check = 0;
         for (int next : c.depthChecks) {
-            auto values = evaluate(next);
-            compare(c.depth, next, first, values);
-            if (!last.empty()) compare(previous, next, last, values);
-            last = std::move(values);
-            previous = next;
+            std::vector<Replicas> values;
+            if (c.shareDepth()) {
+                values.reserve(baseline.size());
+                for (const auto& row : depthRows[check++]) values.push_back(row.prefix[id].at(n));
+            } else
+                values = evaluate(next);
+            for (size_t i = 0; i < samplesByDepth.size(); ++i)
+                compare(grid[i], next, samplesByDepth[i], values);
+            samplesByDepth.push_back(std::move(values));
         }
+        tails = DepthTail::bounds(grid, depthTrials);
+        for (const auto& t : tails)
+            if (t.supported(grid.back()) && t.upper <= c.depthTolerance) {
+                depthCandidate = t.depth;
+                break;
+            }
+        if (depthCandidate > c.depth)
+            std::cerr << "Depth " << c.depth << " failed. Candidate for a new run: " << depthCandidate
+                      << " (verify with a new seed).\n";
+        else if (depthCandidate < 0)
+            std::cerr << "No supported depth in this grid. Inspect paired95 and the depth range.\n";
         // Keep the checkpoint, reported depth cap and output rows at D.
         // Times still include all checks, with their own subtotal.
+        depthRows.clear();
         stats = original;
         checkedIncidences = traced - earlier;
         traced = earlier;
@@ -747,6 +790,14 @@ class Integrator {
                     << a.radius << ',' << a.bound() << ',' << int(a.bound() <= c.depthTolerance) << '\n';
             }
         csv.close();
+        auto profile = file("_depth_profile.csv");
+        profile << "depth,deeper_checks,supported,max_from,max_to,upper,passed\n";
+        for (const auto& t : tails) {
+            const bool supported = t.supported(c.depthChecks.back());
+            profile << t.depth << ',' << t.farther << ',' << int(supported) << ',' << t.from << ',' << t.to
+                    << ',' << t.upper << ',' << int(supported && t.upper <= c.depthTolerance) << '\n';
+        }
+        profile.close();
     }
     void save() const {
         saveDepth();
@@ -846,8 +897,11 @@ class Integrator {
         if (!depthTrials.empty())
             out << ",\"depth_passed\":" << (depthPassed() ? "true" : "false")
                 << ",\"depth_seed\":" << checkSeed() << ",\"depth_samples\":" << c.depthSamples
+                << ",\"depth_mode\":\"" << (c.shareDepth() ? "shared" : "replay") << "\""
                 << ",\"depth_traced\":" << checkedIncidences << ",\"depth_check_ms\":" << depthMs
                 << ",\"depth_rtol\":" << c.depthTolerance << ",\"depth_upper\":" << depthWorst
+                << ",\"depth_candidate\":" << (depthCandidate >= 0 ? std::to_string(depthCandidate) : "null")
+                << ",\"depth_comparisons\":" << depthTrials.size()
                 << ",\"depth_max_checked\":" << c.depthChecks.back();
         if (c.adaptive)
             out << ",\"rtol\":" << c.target << ",\"orientation_converged\":" << (passed ? "true" : "false")

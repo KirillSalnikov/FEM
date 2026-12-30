@@ -1,6 +1,7 @@
 #pragma once
 #include "device.hpp"
 #include "billiard.hpp"
+#include <vector>
 
 namespace eik {
 EHD int add(int* x, int v = 1) {
@@ -356,7 +357,32 @@ struct Chain {
 #endif
     }
 };
+// An exit belongs to the first requested depth at which its ray is
+// present. In breadth-first kernels a queue end marks each boundary.
+// MeshTrace emits each incidence independently and records the level
+// directly. Shadow apertures belong to group zero in either case.
+struct DepthGroups {
+    int count = 1, cut[8]{}, end[8]{};
+    bool tagged = false;
+    void start(int depth, const std::vector<int>& checks) {
+        count = 1 + int(checks.size());
+        for (int i = 0; i < count - 1; ++i) {
+            cut[i] = i ? checks[i - 1] : depth;
+            end[i] = INT_MAX;
+        }
+    }
+    void close(int level, int n) {
+        for (int i = 0; i < count - 1; ++i)
+            if (cut[i] == level) end[i] = n;
+    }
+    EHD int index(int row, int level) const {
+        int i = 0;
+        while (i < count - 1 && (tagged ? level > cut[i] : row >= end[i])) ++i;
+        return i;
+    }
+};
 struct Transport {
+    DepthGroups groups;
     long long modes = 0, tir = 0, remaining = 0, orbit = 0;
     int depth = 0, resident = 0, parallel = 0, lastDirect = 0, fallbackBatches = 0;
 };
@@ -380,12 +406,13 @@ inline int propagate(Device& d, const Shape* s, const Light* lights, int batch, 
     Progress p = progress.one();
     int n = p.regions;
     t.lastDirect = n;
+    t.groups.close(0, n);
     check_front(n, p.overflow);
     if (!n || n > rows.size) throw std::runtime_error("invalid direct illumination");
     while (n && level < depth) {
         if (n > INT_MAX / (2 * faces * 26)) throw std::runtime_error("front too large, reduce --batch");
         const int end = offset + n;
-        if (!d.cpu && compact && level >= 2 && n <= tailLimit && depth - level >= 4) {
+        if (t.groups.count == 1 && !d.cpu && compact && level >= 2 && n <= tailLimit && depth - level >= 4) {
             Step op{s, threshold.p, flux.p, pairs.p, rows.p, rows.size};
             int span = std::min({(rows.size - end) / n, team / n, depth - level});
             Run r{};
@@ -432,6 +459,7 @@ inline int propagate(Device& d, const Shape* s, const Light* lights, int batch, 
         offset = end;
         n = p.regions;
         ++level;
+        t.groups.close(level, offset + n);
     }
     t.modes += offset + n;
     t.depth = std::max(t.depth, level - int(!n));
