@@ -51,6 +51,38 @@ int main() {
             }
     std::cout << "prism azimuth weighted moment error " << worst << '\n';
     check(worst < 4.e-4, "biased azimuth rule");
+    // Extending the rank-one rule keeps every node up to 2^16 and
+    // separates the generators after that prefix.
+    Lattice base(373, .01, 64, false, false);
+    Lattice extended(373, .01, 64, false, false, true);
+    for (unsigned i : {0u, 1u, 549u, 65535u, 65536u}) {
+        Light d(0., 0.), e(0., 0.);
+        Rotation p, q;
+        base.sample(d, p, i, 2);
+        extended.sample(e, q, i, 2);
+        check((norm2(d.d - e.d) == 0. && p.c == q.c && p.s == q.s) == (i < 65536u),
+              "extended lattice prefix");
+    }
+    // Project the known sphere measure onto a single wall's tangent
+    // rectangle. The change of variables contributes 1/(q.n).
+    for (double theta : {25., 70., 120., 180.}) {
+        auto g = MirrorControl::prism(3357., .4128, 1.3116, theta);
+        check(g.gain > 0. && g.mean > 0., "inactive mirror control");
+        double chord = 1. / g.inverseChord;
+        double sample = 0.;
+        constexpr int perSide = 256;
+        const double du = 8. * pi / (g.a * perSide), dv = 8. * pi / (g.b * perSide);
+        for (int i = 0; i < perSide; ++i)
+            for (int j = 0; j < perSide; ++j) {
+                double u = (i + .5 - perSide * .5) * du, v = (j + .5 - perSide * .5) * dv;
+                double y = sqrt(1. - u * u - v * v);
+                Vec q{u, y, v};
+                Vec s = frame(q).p * sqrt(std::max(0., 1. - chord * chord * .25));
+                sample += g.spike(s - q * (chord * .5), s + q * (chord * .5)) / y;
+            }
+        check(fabs(6. * sample * du * dv / (4. * pi * g.mean) - 1.) < 2.e-8, "analytic mirror average");
+    }
+    check(MirrorControl::prism(100., .4, 1.3116, 0.).gain == 0., "forward mirror cutoff");
     Lattice rule(777, .01, 64, false, false);
     rule.focusBackscatter(50000., .08);
     double mass = 0., z2 = 0.;

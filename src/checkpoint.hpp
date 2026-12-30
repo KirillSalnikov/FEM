@@ -9,12 +9,16 @@ namespace eik {
 // schema tag. Refuse changes that would alter any individual quadrature node.
 inline std::string runIdentity(const Config& c) {
     std::ostringstream s;
-    s << "FEM-ML-2 " << std::hexfloat << c.n << ' ' << c.mu << ' ' << c.diameter << ' ' << c.sizes.front()
-      << ' ' << c.lambda << ' ' << c.dimensionless << ' ' << c.wholeCaps << ' ' << c.projected << ' '
-      << c.seed << ' ' << c.azimuths << ' ' << c.mbsLattice << ' ' << c.focus << ' ' << c.prismFocus << ' '
-      << c.three << ' ' << c.automatic << ' ' << c.lowDepth << ' ' << c.midDepth << ' ' << c.depth << ' '
-      << c.tau << ' ' << c.coarseFlux << ' ' << c.coarseAperture << ' ' << c.midFlux << ' ' << c.midAperture
-      << ' ' << c.minFlux << ' ' << c.minAperture << ' ' << c.mixed << ' ' << c.cpu << ' ' << c.theta.size();
+    s << "FEM-ML-2";
+    if (c.extendedLattice) s << "-e";
+    if (c.mirrorControl) s << "-m";
+    if (c.individual) s << "-i";
+    s << ' ' << std::hexfloat << c.n << ' ' << c.mu << ' ' << c.diameter << ' ' << c.sizes.front() << ' '
+      << c.lambda << ' ' << c.dimensionless << ' ' << c.wholeCaps << ' ' << c.projected << ' ' << c.seed
+      << ' ' << c.azimuths << ' ' << c.mbsLattice << ' ' << c.focus << ' ' << c.prismFocus << ' ' << c.three
+      << ' ' << c.automatic << ' ' << c.lowDepth << ' ' << c.midDepth << ' ' << c.depth << ' ' << c.tau << ' '
+      << c.coarseFlux << ' ' << c.coarseAperture << ' ' << c.midFlux << ' ' << c.midAperture << ' '
+      << c.minFlux << ' ' << c.minAperture << ' ' << c.mixed << ' ' << c.cpu << ' ' << c.theta.size();
     for (double a : c.theta) s << ' ' << a;
     s << '\n';
     return s.str();

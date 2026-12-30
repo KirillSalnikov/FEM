@@ -41,6 +41,9 @@ class Integrator {
     Lattice lattice;
     AzimuthProposal azimuth;
     bool usePrism() const { return c.wholeCaps && c.projected && !d.cpu; }
+    MirrorControl mirror(int i) const {
+        return c.mirrorControl ? MirrorControl::prism(kH, c.diameter, c.n, c.theta[i]) : MirrorControl{};
+    }
     std::vector<Record> rows;
     Buffer<Mode> data;
 
@@ -53,6 +56,8 @@ class Integrator {
 #pragma omp parallel for schedule(dynamic)
         for (int j = 0; j < nt; ++j) {
             double theta = c.theta[ids[j]] * pi / 180.;
+            const MirrorControl cv = mirror(ids[j]);
+            const double scale = kH * kH / (4. * pi) * units;
             const int count = (c.theta[ids[j]] == 0. || c.theta[ids[j]] == 180.) ? 1 : c.azimuths;
             for (size_t i = 0; i < sun.size(); ++i) {
                 const auto& r = rot[i];
@@ -64,8 +69,10 @@ class Integrator {
                     Detector det = Detector::make(sun[i], theta, c.prismFocus ? atan2(sp, cp) : phi);
                     Jones a = job.integrate(far.begin[i], far.begin[i + 1], det);
                     auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
+                    if (cv.gain > 0.) cv.correct(m, -scale * scale * cv.spike(sun[i].d, det.d));
                     for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * (r.weight * w) / count;
                 }
+                if (cv.gain > 0.) cv.correct(dest, scale * scale * cv.mean);
             }
         }
     }
@@ -81,7 +88,10 @@ class Integrator {
         sums.clear();
 #ifdef __CUDACC__
         std::vector<View> views;
-        for (int j = 0; j < nt; ++j) views.push_back(View::at(c.theta[ids[j]], j));
+        for (int j = 0; j < nt; ++j) {
+            views.push_back(View::at(c.theta[ids[j]], j));
+            views.back().cv = mirror(ids[j]);
+        }
 #endif
         // Replica is the fastest index, including at a batch boundary.
         for (int begin = first * shifts; begin < end * shifts; begin += level.batch) {
@@ -181,6 +191,27 @@ class Integrator {
         }
         return 2.3646242516 * sqrt(spread / (shifts * (shifts - 1.))) / m[0];
     }
+    // Sparse expensive corrections need not force every other active
+    // theta to the same depth budget. Respect the nested prefix constraint
+    // even when one level is already at its cap.
+    bool refineRow(int j, const Precision& e, Counts& t) const {
+        const double a = variation(rows[j], 0, e) / c.target;
+        const double b = c.three ? variation(rows[j], 1, e) / c.target : 0.;
+        const double h = variation(rows[j], 2, e) / c.target;
+        bool low = a > .44, mid = b > (c.fast ? .34 : .4), high = h > (c.fast ? .35 : .4);
+        if (!low && !mid && !high) {
+            low = a >= std::max(b, h);
+            mid = b >= std::max(a, h);
+            high = h >= std::max(a, b);
+        }
+        auto extend = [&](int n, bool yes) { return yes ? std::min(n * 2, c.maxSamples) : n; };
+        const Counts prev = t;
+        t.fine = extend(prev.fine, high);
+        if (c.three) t.middle = std::max(extend(prev.middle, mid), t.fine);
+        t.coarse = std::max({t.fine, t.middle, extend(prev.coarse, low)});
+        return prev.coarse != t.coarse || prev.middle != t.middle || prev.fine != t.fine;
+    }
+
     int refine(const std::vector<Precision>& err, std::vector<bool>& active,
                std::vector<Counts>& target) const {
         // Repeated tests can stop on a lucky group of shifts. Require a
@@ -196,8 +227,14 @@ class Integrator {
                 for (int q = 0; q < 5; ++q)
                     local[q] = err[std::clamp(j + q - 2, 0, int(rows.size()) - 1)].error();
                 std::sort(local, local + 5);
-                if (std::max(err[j].error(), local[2]) <= reserve * c.target || maxima[2] >= c.maxSamples) {
+                if (std::max(err[j].error(), local[2]) <= reserve * c.target ||
+                    (!c.individual && maxima[2] >= c.maxSamples)) {
                     active[j] = false;
+                    continue;
+                }
+                if (c.individual) {
+                    active[j] = refineRow(j, err[j], target[j]);
+                    if (active[j]) ++next;
                     continue;
                 }
                 ++next;
@@ -226,7 +263,7 @@ class Integrator {
                     if (c.three && maxima[1] >= c.maxSamples) grow[2] = true;
                 }
             }
-        if (!next) return 0;
+        if (c.individual || !next) return next;
         // Move the still active rows in lockstep. A hemisphere of new
         // incidence directions is transported only once at each level.
         auto extendCount = [&](int i) { return std::min(c.maxSamples, maxima[i] * (1 + int(grow[i]))); };
@@ -257,12 +294,22 @@ class Integrator {
                int batch)
         : c(cfg), d(dev), model(s), stats(t), times(tm), kH(c.sizes[0] / shape.req),
           units(c.dimensionless ? 1. : c.lambda / (2 * pi)),
-          lattice(c.seed, 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus, c.mbsLattice),
+          lattice(c.seed, 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus, c.mbsLattice,
+                  c.extendedLattice),
           azimuth{c.prismFocus ? kH : 0., c.diameter, c.n}, rows(c.theta.size()), data(d),
           levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(4096, 32 * batch), c.coarseFlux,
                   c.coarseAperture},
                  {c.midDepth, c.batch || d.cpu ? batch : std::min(1024, 8 * batch), c.midFlux, c.midAperture},
-                 {c.depth, c.batch || d.cpu ? batch : 2 * batch, c.minFlux, c.minAperture}} {}
+                 {c.depth, c.batch || d.cpu ? batch : 2 * batch, c.minFlux, c.minAperture}} {
+        // Deep, narrow prisms leave very few active footprints in the tail.
+        // Let independent incidences fill the device on these sparse layers.
+        // Avoid this policy for cavities, which have many more live branches.
+        if (!c.batch && usePrism() && c.depth >= 64 && c.diameter <= .7 && c.minFlux > 0.) {
+            int cap = 1;
+            while (cap < 4096 && size_t(2 * cap) <= d.budget / (2u << 20)) cap *= 2;
+            for (auto& level : levels) level.batch = std::max(level.batch, cap);
+        }
+    }
     void integrate(std::vector<Mueller>& output) {
         auto target = c.counts;
         if (c.adaptive) {
@@ -347,15 +394,20 @@ class Integrator {
                              : "uniform")
             << "\",\"shifts\":" << shifts << ",\"low_depth\":" << c.lowDepth
             << ",\"coarse_flux\":" << c.coarseFlux << ",\"coarse_aperture\":" << c.coarseAperture
-            << ",\"low_batch\":" << levels[0].batch << ",\"max_low_count\":" << maxima[0]
-            << ",\"max_fine_count\":" << maxima[2] << ",\"traced\":" << traced << ",\"rounds\":" << rounds
-            << ",\"pointwise95\":";
+            << ",\"low_batch\":" << levels[0].batch << ",\"fine_batch\":" << levels[2].batch
+            << ",\"max_low_count\":" << maxima[0] << ",\"max_fine_count\":" << maxima[2]
+            << ",\"traced\":" << traced << ",\"rounds\":" << rounds << ",\"pointwise95\":";
         if (std::isfinite(worst))
             out << worst;
         else
             out << "null";
-        out << ",\"lattice\":\"" << (c.mbsLattice ? "mbs" : "balanced")
-            << "\",\"levels\":" << (c.three ? 3 : 2);
+        out << ",\"lattice\":\""
+            << (c.mbsLattice        ? "mbs"
+                : c.extendedLattice ? "extended"
+                                    : "balanced")
+            << "\",\"allocation\":\"" << (c.individual ? "individual" : "shared")
+            << "\",\"mirror_control\":" << (c.mirrorControl ? "true" : "false")
+            << ",\"levels\":" << (c.three ? 3 : 2);
         if (c.three)
             out << ",\"mid_depth\":" << c.midDepth << ",\"mid_flux\":" << c.midFlux
                 << ",\"mid_aperture\":" << c.midAperture << ",\"max_middle_count\":" << maxima[1]

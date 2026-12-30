@@ -42,7 +42,9 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --rtol R                 pointwise statistical target (0.01 means 1 percent)
   --max-orientations N     limit per shift, power of two (131072)
   --orientation-plan CSV   fixed counts per angle, e.g. a previous _plan.csv
-  --lattice balanced|mbs    rank-1 rule, balanced by default
+  --lattice balanced|extended|mbs   rank-1 rule (default balanced)
+  --allocation shared|individual    grow all active rows together or separately (shared)
+  --mirror-control          analytic control variate for the six prism side walls
   --sampling auto|uniform|hollow|prism   importance density (auto)
   --low-depth N            depth of the coupled control (4)
   --coarse-flux F          flux threshold for the control
@@ -107,6 +109,7 @@ struct Config {
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
     bool three = false, mbsLattice = false, prismFocus = false;
+    bool extendedLattice = false, individual = false, mirrorControl = false;
     int midDepth = -1;
     double midFlux = 1.e-5, midAperture = 2.e-5;
     std::vector<Counts> counts;
@@ -293,9 +296,18 @@ struct Config {
             } else if (k == "--lattice") {
                 mlSetting = true;
                 auto rule = next();
-                if (rule != "balanced" && rule != "mbs")
-                    throw std::invalid_argument("expected balanced or mbs lattice");
+                if (rule != "balanced" && rule != "extended" && rule != "mbs")
+                    throw std::invalid_argument("expected balanced, extended or mbs lattice");
                 mbsLattice = rule == "mbs";
+                extendedLattice = rule == "extended";
+            } else if (k == "--allocation") {
+                autoSetting = true;
+                auto allocation = next();
+                if (allocation != "individual" && allocation != "shared")
+                    throw std::invalid_argument("expected shared or individual allocation");
+                individual = allocation == "individual";
+            } else if (k == "--mirror-control") {
+                mlSetting = mirrorControl = true;
             } else if (k == "--sampling") {
                 mlSetting = true;
                 sampling = next();
@@ -350,7 +362,7 @@ struct Config {
         if (caps == "whole" && mu != 0.) throw std::invalid_argument("whole caps require a solid column");
         wholeCaps = mu == 0. && (caps == "whole" || (caps == "auto" && (scice || fast)));
         if (autoSetting && !adaptive)
-            throw std::invalid_argument("--rtol and --max-orientations require --fullauto");
+            throw std::invalid_argument("--rtol, --max-orientations and --allocation require --fullauto");
         if (mlSetting && !multilevel())
             throw std::invalid_argument("use --fullauto or --orientation-plan with the selected settings");
         if (multilevel()) {
@@ -378,6 +390,9 @@ struct Config {
             if (coarseFlux < 0. || coarseAperture < 0. || !std::isfinite(coarseAperture * coarseAperture) ||
                 (!projected && coarseAperture != 0.))
                 throw std::invalid_argument("invalid control thresholds for diffraction model");
+            if (mirrorControl && (mu != 0. || !projected))
+                throw std::invalid_argument(
+                    "mirror control requires a solid prism with projected diffraction");
             if (sampling == "prism" && mu != 0.)
                 throw std::invalid_argument("prism sampling requires a solid column");
             prismFocus = sampling == "prism" || (sampling == "auto" && (scice || fast) && mu == 0.);

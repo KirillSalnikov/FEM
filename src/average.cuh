@@ -1,6 +1,7 @@
 #pragma once
 #include "far_field.cuh"
 #include "azimuth.hpp"
+#include "mirror.hpp"
 
 namespace eik {
 struct Rotation {
@@ -10,6 +11,7 @@ struct Rotation {
 struct View {
     double ct, st;
     int index;
+    MirrorControl cv{};
     static View at(double theta, int index) {
         double t = theta * pi / 180.;
         return {cos(t), sin(t), index};
@@ -47,6 +49,7 @@ struct ReduceMueller {
     const Detector* det;
     Mueller* mu;
     int nphi, nt, nout;
+    const Light* lights;
     double scale;
     const double* wt;
     EHD void operator()(int idx) const {
@@ -60,6 +63,7 @@ struct ReduceMueller {
             int k = group * nphi + l;
             double c = det[k].cp, s = det[k].sp;
             Mueller m = Mueller::from(j[k] * Jones{{c, 0}, {-s, 0}, {s, 0}, {c, 0}});
+            if (r.cv.gain > 0.) r.cv.correct(m, -r.cv.spike(lights[a].d, det[k].d));
 #pragma unroll
             for (int h = 0; h < 8; ++h) v[h] += m.m[col[h]] * (wt ? wt[k] : 1.);
         }
@@ -71,6 +75,12 @@ struct ReduceMueller {
         if (lane == 0) {
             auto dst = mu[rotations[a].replica * nout + r.index].m;
             double w = scale * rotations[a].weight;
+            if (r.cv.gain > 0.) {
+                // Add the exact integral once, without the proposal weights.
+                Mueller plus{};
+                r.cv.correct(plus, r.cv.mean * double(nphi) / rotations[a].weight);
+                for (int h = 0; h < 8; h++) v[h] += plus.m[col[h]];
+            }
 #pragma unroll
             for (int h = 0; h < 8; ++h) atomicAdd(dst + col[h], v[h] * w);
         }
@@ -114,7 +124,7 @@ struct DeviceAverage {
                       Detectors{v, poses.p, sun, azimuth.p + p, w, np, far.det.p, prop, weights.p});
                 far.launch(w, kH, mixed);
                 d.run(count * nt * 32, ReduceMueller{far.result.p, v, poses.p, far.det.p, out, np, nt, nout,
-                                                     scale * scale / nphi, weights.p});
+                                                     sun, scale * scale / nphi, weights.p});
             }
         }
         d.sync();

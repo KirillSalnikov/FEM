@@ -100,6 +100,12 @@ def lattice(cpu, gpu=None):
         if gpu:
             _, b, _ = run(gpu, *solid, "--batch", 13)
             require(compare(a, b) < 2e-8, "prism streaming versus CPU")
+        ctrl = [*solid, "--mirror-control", "--lattice", "extended"]
+        meta, expected, _ = run(cpu, *ctrl, "--batch", 4)
+        require(meta["mirror_control"] and meta["lattice"] == "extended", "missing high-order rule")
+        if gpu:
+            _, b, _ = run(gpu, *ctrl, "--batch", 13)
+            require(compare(expected,b)<2.e-8, "prism control variate CPU/CUDA")
         for model in ["surface", "projected"]:
             solid = ["--scice-column", "--ka", 10000, "--depth", 10, "--beta", 36.5,
                      "--gamma", 7.3, "--theta-points", 37, "--diffraction", model, "--jones"]
@@ -145,6 +151,8 @@ def checkpoint(cpu):
         require(compare(orig,replay)<1.e-13,"checkpoint changed average")
         attempt("overwrite",16,1,"--checkpoint",path)
         attempt("mismatch",16,1,"--resume",path,"--seed",33)
+        attempt("changed-generator",16,1,"--resume",path,"--lattice","extended")
+        attempt("changed-allocation",16,1,"--resume",path,"--allocation","individual")
         grown,g=attempt("grown",32,3,"--resume",path)
         straight,h=attempt("straight",32,3)
         require(g["traced"]>0 and compare(grown,straight)<1.e-11,"resuming with larger cap")
@@ -161,7 +169,9 @@ def main():
     for binary in sys.argv[1:]:
         for method in ["surface", "projected"]:
             slab(binary, method)
-    for args in [("--scice-column", "--mu", 0), ("--scice-column", "--ka-list", "1000,2000"),
+    for args in [("--allocation", "individual"), ("--fullauto", "--allocation", "unknown"),
+                 ("--fullauto", "--mirror-control"), ("--fullauto", "--lattice", "unknown"),
+                 ("--scice-column", "--mu", 0), ("--scice-column", "--ka-list", "1000,2000"),
                  ("--fullauto", "--sampling", "prism"), ("--fullauto", "--mid-depth", 7),
                  ("--caps", "whole"), ("--caps", "unknown"), ("--fullauto", "--orientations", 4), ("--fullauto", "--max-orientations", 15),
                  ("--fullauto", "--rtol", 0.), ("--fullauto", "--ka-list", "7,8"),

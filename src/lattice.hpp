@@ -55,13 +55,17 @@ class Lattice {
     bool sideNormal = false;
     // The balanced generating vector was selected using the shortest
     // dual vectors of dyadic rules, before comparing the optical output.
+    // Extended changes only bits above bit 15, so all prefixes up to
+    // 65536 are identical. Its upper digits avoid a short fixed dual
+    // vector (-792,-5,1) of the original rule for larger budgets.
     uint32_t g2, g3;
     Proposal x, y;
 
   public:
-    Lattice(uint32_t seed, double s, int phi, bool hollow, bool mbs)
-        : focused(hollow), g2(mbs ? 96202023u : 5833u), g3(mbs ? 235359721u : 29957u),
-          x{s, {.6475, .0199}, {.8056, .1422}}, y{3 * s, {.5326, .0535}, {.7438, .2525}} {
+    Lattice(uint32_t seed, double s, int phi, bool hollow, bool mbs, bool extended = false)
+        : focused(hollow), g2(mbs ? 96202023u : (extended ? 18290377u : 5833u)),
+          g3(mbs ? 235359721u : (extended ? 44397829u : 29957u)), x{s, {.6475, .0199}, {.8056, .1422}},
+          y{3 * s, {.5326, .0535}, {.7438, .2525}} {
         for (int i = 0; i < shifts; ++i) {
             std::mt19937 rnd(initialShift[i] + seed);
             for (auto& q : offset[i]) q = rnd();
