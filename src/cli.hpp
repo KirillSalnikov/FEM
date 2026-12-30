@@ -21,6 +21,7 @@ Shape and material
   --particle-file FILE     MBS polygon file. Geometry is checked independently
   --symmetry auto|none     average over a verified domain or the entire sphere
   --scice-column           solid column from ka and wavelength (one size)
+  --mesh-panels split|whole  retain convex input faces of up to 8 vertices with whole
   --caps auto|split|whole  tessellate or merge planar hexagonal ends
   --particle 1 H D         solid column, diameter across opposite vertices
   --particle 10 H D A      hollow column, A = atan(mu H / D) in degrees
@@ -207,7 +208,7 @@ struct Config {
     explicit Config(int argc, char** argv) {
         bool explicitModel = false, explicitDepth = false, phiSet = false, controlFlux = false,
              controlArea = false, autoSetting = false, mlSetting = false, azimuthSet = false;
-        std::string sampling = "auto", caps = "auto";
+        std::string sampling = "auto", caps = "auto", panelMode;
         bool fluxSet = false, apertureSet = false, midSet = false;
         bool explicitCutoff = false, fixed = false, ratio = false, particle = false, cap = false,
              grid = false, uniform = false;
@@ -322,6 +323,10 @@ struct Config {
             } else if (k == "--theta-grid-file") {
                 grid = true;
                 filename = next();
+            } else if (k == "--mesh-panels") {
+                panelMode = next();
+                if (panelMode != "whole" && panelMode != "split")
+                    throw std::invalid_argument("invalid mesh panel mode");
             } else if (k == "--shadow") {
                 shadow = next();
                 if (shadow != "silhouette" && shadow != "convex-hull")
@@ -441,13 +446,15 @@ struct Config {
         if (!meshFile.empty()) {
             if (particle || ratio || scice || caps != "auto")
                 throw std::invalid_argument("choose just one mesh or built-in shape");
-            mesh = Mesh::load(meshFile, obj, shadow == "convex-hull");
+            mesh = Mesh::load(meshFile, obj, shadow == "convex-hull", panelMode == "whole");
             domain = mesh.domain();
             mu = 0.;
             diameter = 1.;
             height = mesh.length;
             if (!explicitModel) projected = true;
         }
+        if (!panelMode.empty() && !mesh.present())
+            throw std::invalid_argument("--mesh-panels requires imported mesh");
         if (!shadow.empty() && (!mesh.present() || !projected))
             throw std::invalid_argument(
                 "--shadow requires --obj or --particle-file and projected diffraction");
@@ -539,7 +546,8 @@ struct Config {
         gamma = fmod(gamma, 360.);
         phi = fmod(phi, 360.);
         auto shape = Shape(n, diameter, mu);
-        if (mesh.present()) shape.attach(mesh.panels.data(), int(mesh.panels.size()), mesh.req);
+        if (mesh.present())
+            shape.attach(mesh.panels.data(), int(mesh.panels.size()), mesh.req, mesh.rims.data());
         if (sizes.empty())
             sizes.push_back(particle || mesh.present() ? 2. * pi * shape.req * height / lambda : 200.);
         std::set<double> seen;

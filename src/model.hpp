@@ -43,12 +43,29 @@ EHD int hi(int a, int b) {
 struct UV {
     double x, y;
 };
+// A planar convex polygon in an orthonormal bounding box. Keep
+// its unit-square chart when projecting a mask between arbitrary planes.
+struct Rim {
+    static constexpr int limit = 8;
+    UV v[limit];
+    int count;
+    EHD bool inside(UV q) const {
+        for (int i = 0, j = count - 1; i < count; j = i++) {
+            UV p = v[j], r = v[i];
+            if ((r.x - p.x) * (q.y - p.y) - (r.y - p.y) * (q.x - p.x) < -hit_eps) return false;
+        }
+        return true;
+    }
+};
 struct Face {
     Vec a, u, v, n, dualU, dualV;
-    int tri;
+    int rim = -1;
+    bool tri = false;
     bool hex = false, hull = false, subdivided = false;
     double area;
-    EHD double jacobian() const { return area * (hex ? 4. / 3. : 1. + tri); }
+    EHD double jacobian() const {
+        return rim < 0 ? area * (hex ? 4. / 3. : 1. + tri) : sqrt(norm2(cross(u, v)));
+    }
     EHD Vec point(double x, double y) const { return a + u * x + v * y; }
     EHD UV project(Vec x) const { return {dot(x - a, dualU), dot(x - a, dualV)}; }
     EHD bool inside(UV q) const {
@@ -66,9 +83,11 @@ struct Shape {
     Face f[faces];
     double n, mu, req;
     const Face* panels = nullptr;
+    const Rim* rims = nullptr;
     int count = faces;
     EHD const Face& facet(int i) const { return panels ? panels[i] : f[i]; }
-    void attach(const Face* p, int n, double radius) {
+    void attach(const Face* p, int n, double radius, const Rim* data = nullptr) {
+        rims = data;
         panels = p;
         count = n;
         req = radius;
@@ -84,7 +103,8 @@ struct Shape {
             const double c = dot(t.n, d);
             if ((ice ? c : -c) <= 1.e-12) continue;
             const double s = dot(t.a - x, t.n) / c;
-            if (s > hit_eps && s < best && t.inside(t.project(x + d * s))) {
+            if (s > hit_eps && s < best &&
+                (t.rim >= 0 ? rims[t.rim].inside(t.project(x + d * s)) : t.inside(t.project(x + d * s)))) {
                 best = s;
                 g = j;
             }

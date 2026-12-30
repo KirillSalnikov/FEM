@@ -18,6 +18,7 @@ struct Mesh {
     using Polygon = std::vector<int>;
     using Key = std::array<long long, 3>;
     std::vector<Face> panels, screen;
+    std::vector<Rim> rims;
     double length = 0., req = 0.;
     int components = 0, order = 1, polygonCount = 0;
     bool convex = true, horizontal = false, vertical = false;
@@ -314,6 +315,56 @@ struct Mesh {
         for (auto [i, j] : edges) require(edges.count({j, i}), "open shadow hull");
         require(!screen.empty() && screen.size() <= size_t(INT_MAX / 8192), "invalid shadow panel count");
     }
+    bool join(const Polygon& poly, Face& merged) {
+        if (poly.size() < 4 || poly.size() > Rim::limit) return false;
+        // The narrowest rectangle is unnecessary. Use the longest edge
+        // to fix a well-conditioned, winding-preserving local frame.
+        Vec axis{};
+        double best = 0;
+        for (int i = 0, j = int(poly.size()) - 1; i < int(poly.size()); j = i++) {
+            Vec side = vertices[poly[i]] - vertices[poly[j]];
+            double l = norm2(side);
+            if (l > best) {
+                best = l;
+                axis = side;
+            }
+        }
+        if (best < 1.e-25) return false;
+        Vec org = vertices[poly.front()], u = unit(axis), v = unit(cross(merged.n, u));
+        u = cross(v, merged.n);
+        Rim rim{};
+        rim.count = int(poly.size());
+        double xl = 0., xr = 0., yl = 0., yr = 0.;
+        for (int i = 0; i < rim.count; ++i) {
+            Vec p = vertices[poly[i]] - org;
+            if (fabs(dot(p, merged.n)) > 5.e-13) return false;
+            double x = dot(p, u), y = dot(p, v);
+            xl = std::min(xl, x);
+            xr = std::max(xr, x);
+            yl = std::min(yl, y);
+            yr = std::max(yr, y);
+            rim.v[i] = {x, y};
+        }
+        double dx = xr - xl, dy = yr - yl;
+        if (dx * dy <= 1.e-14) return false;
+        for (int i = 0; i < rim.count; ++i) rim.v[i] = {(rim.v[i].x - xl) / dx, (rim.v[i].y - yl) / dy};
+        double area = 0.;
+        for (int i = 0, j = rim.count - 1; i < rim.count; j = i++) {
+            UV a = rim.v[j], b = rim.v[i];
+            area += a.x * b.y - b.x * a.y;
+            for (int k = 0; k < rim.count; ++k) {
+                UV c = rim.v[k];
+                if ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) < -1.e-13) return false;
+            }
+        }
+        if (area < 1.e-10) return false;
+        Vec corner = org + u * xl + v * yl;
+        merged = facet(corner, corner + u * dx, corner + v * dy, false);
+        merged.rim = int(rims.size());
+        merged.area *= .5 * area;
+        rims.push_back(rim);
+        return true;
+    }
     void splitFace(const Polygon& poly) {
         std::vector<Vec> p;
         for (int i : poly) p.push_back(vertices[i]);
@@ -356,7 +407,8 @@ struct Mesh {
     }
 
   public:
-    static Mesh load(const std::filesystem::path& path, bool obj, bool hullShadow = false) {
+    static Mesh load(const std::filesystem::path& path, bool obj, bool hullShadow = false,
+                     bool whole = false) {
         Mesh m;
         m.parse(path, obj);
         m.normalize();
@@ -364,13 +416,28 @@ struct Mesh {
         m.detect();
         m.convex = m.components == 1;
         m.polygonCount = int(m.polygons.size());
+        std::vector<size_t> starts;
         for (const auto& p : m.polygons) {
             size_t start = m.panels.size();
+            starts.push_back(start);
             m.splitFace(p);
             // The input polygon is symmetric as a whole. A diagonal
             // chosen by ear clipping need not respect that symmetry.
             if (m.panels.size() - start > 1)
                 for (size_t j = start; j < m.panels.size(); ++j) m.panels[j].subdivided = true;
+        }
+        if (whole && m.convex) {
+            starts.push_back(m.panels.size());
+            std::vector<Face> combined;
+            for (size_t i = 0; i < m.polygons.size(); ++i) {
+                auto f = m.panels[starts[i]];
+                if (f.subdivided && m.join(m.polygons[i], f))
+                    combined.push_back(f);
+                else
+                    combined.insert(combined.end(), m.panels.begin() + starts[i],
+                                    m.panels.begin() + starts[i + 1]);
+            }
+            m.panels = std::move(combined);
         }
         require(m.panels.size() <= size_t(INT_MAX / 8192), "too many panels for the orientation batch");
         if (hullShadow && !m.convex) m.makeScreen();

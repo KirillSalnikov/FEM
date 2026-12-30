@@ -18,7 +18,7 @@ struct StartMesh {
         const Face& f = model->panels[i % model->count];
         if (dot(f.n, l.d) >= -1.e-12) return;
         Mask m;
-        m.full(f.tri);
+        m.fullFace(f, model->rims);
         dst.put(i, {l.d, 0., incident(l)}, m);
     }
 };
@@ -125,7 +125,7 @@ template <bool imported> struct WalkPrism {
             bool complete = false;
             if constexpr (imported) {
                 target.copy_active(m);
-                push(f, g, next.d, dot(g.n, next.d), target);
+                push(f, g, next.d, dot(g.n, next.d), target, model->rims);
             } else
                 complete = prismExit(f, g, next.d, m, target);
             if (target.n > Mask::limit || target.area() > 1.e-17)

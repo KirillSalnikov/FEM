@@ -35,7 +35,7 @@ struct MirrorFacet {
         double z = 2. * kH * h, d = norm2(f.u - f.v);
         double b = f.tri ? std::max({d, norm2(f.u), norm2(f.v)}) : std::max(d, norm2(f.u + f.v));
         // max norm of the tangent vector on the six/four vertices
-        if (z == 0. || !f.hull || f.subdivided) return false;
+        if (z == 0. || !f.hull || f.subdivided || f.rim >= 0) return false;
         double radius2 = b * pow(8 * pi / (z * f.jacobian()), 2);
         if (radius2 > .65 * .65) return false;
         double weight = f.area * f.area;

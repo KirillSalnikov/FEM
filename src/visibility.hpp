@@ -108,7 +108,7 @@ struct MeshTrace {
             const auto& f = mesh.panels[i];
             if (dot(f.n, l.d) >= -1.e-12) continue;
             Mask m{};
-            m.full(f.tri);
+            m.fullFace(f, mesh.rims.data());
             visibility.clear(m, i, -1, -l.d, false, [&](const Mask& p) {
                 direct.push_back({{l.d, 0., incident(l)}, p, start + i});
             });
@@ -153,7 +153,7 @@ struct MeshTrace {
                         double den = dot(ray.d, g.n);
                         if ((ray.ice ? den : -den) <= 1.e-12) continue;
                         Mask target = m;
-                        push(f, g, ray.d, den, target);
+                        push(f, g, ray.d, den, target, mesh.rims.data());
                         check_front(0, target.n > Mask::limit);
                         if (target.area() <= 1.e-17) continue;
                         visibility.clear(target, k, from, -ray.d, ray.ice,

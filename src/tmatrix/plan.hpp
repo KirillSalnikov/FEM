@@ -22,6 +22,14 @@ struct Plan {
         if (c.mesh.present()) {
             radius = 0.;
             for (const auto& f : c.mesh.panels) {
+                if (f.rim >= 0) {
+                    const auto& rim = c.mesh.rims[f.rim];
+                    for (int j = 0; j < rim.count; ++j) {
+                        auto v = rim.v[j];
+                        radius = std::max(radius, sqrt(norm2(f.point(v.x, v.y))));
+                    }
+                    continue;
+                }
                 for (Vec v : {f.a, f.a + f.u, f.a + f.v}) radius = std::max(radius, sqrt(norm2(v)));
                 if (!f.tri) radius = std::max(radius, sqrt(norm2(f.a + f.u + f.v)));
             }

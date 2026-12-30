@@ -321,6 +321,23 @@ def meshes(cpu, gpu=None):
     examples = Path(__file__).resolve().parents[1] / "examples"
     tetra, elbow = examples / "tetra.obj", examples / "elbow.obj"
     opts = ["--ka", 67, "--depth", 7, "--theta-points", 37, "--diffraction", "projected"]
+    run(cpu, *opts, "--mesh-panels", "whole", fail=True)
+    run(cpu, *opts, "--obj", tetra, "--mesh-panels", "invalid", fail=True)
+    for shape in ["tip6", "d6", "tetra", "elbow"]:
+        flags = ["--particle-file", examples / "meshes" / (shape + ".particle"), "--ka-list", "40,1000",
+                 "--depth", 5, "--precision", "double", "--jones", "--theta-points", 37,
+                 "--beta", 43.121, "--gamma", 7.12, "--phi", 15.3]
+        if shape == "tip6":
+            flags.extend(["--symmetry", "none"])
+        base, _, ref = run(cpu, *flags, "--mesh-panels", "split")
+        merge = shape in ("tip6", "d6")
+        for exe in (cpu, gpu):
+            if exe is None:
+                continue
+            meta, _, val = run(exe, *flags, "--mesh-panels", "whole")
+            require((meta["merged_faces"] > 0) == merge and
+                    (meta["panels"] < base["panels"]) == merge, "convex panel coalescing")
+            require(compare(ref, val) < 2.e-7, "unchanged complex field for whole panels")
     for file in [tetra, elbow]:
         args = [*opts, "--obj", file, "--orientations", 23, "--phi-points", 4,
                 "--precision", "double", "--batch", 11]

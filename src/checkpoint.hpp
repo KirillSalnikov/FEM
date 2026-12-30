@@ -17,6 +17,11 @@ inline std::string runIdentity(const Config& c) {
         for (auto& f : c.mesh.panels) {
             for (Vec v : {f.a, f.u, f.v}) s << ' ' << v.x << ' ' << v.y << ' ' << v.z;
             s << ' ' << f.tri;
+            if (f.rim >= 0) {
+                auto& rim = c.mesh.rims[f.rim];
+                s << " rim " << rim.count;
+                for (int i = 0; i < rim.count; ++i) s << ' ' << rim.v[i].x << ' ' << rim.v[i].y;
+            }
             if (c.mirrorControl) s << ' ' << f.hull << ' ' << f.subdivided;
         }
     }

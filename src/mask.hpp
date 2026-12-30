@@ -27,6 +27,12 @@ struct Mask {
         n = src.n;
         for (int i = 0; i < lo(n, limit); ++i) v[i] = src.v[i];
     }
+    EHD void fullFace(const Face& f, const Rim* rims) {
+        if (f.rim < 0) return full(f.tri);
+        const Rim& b = rims[f.rim];
+        n = b.count;
+        for (int i = 0; i < n; ++i) v[i] = b.v[i];
+    }
     EHD void full(int tri) {
         n = 4 - tri;
         v[0] = {0., 0.};
@@ -147,6 +153,13 @@ struct Projection {
         x = {dot(du, g.dualU), dot(dv, g.dualU), q.x};
         y = {dot(du, g.dualV), dot(dv, g.dualV), q.y};
     }
+    EHD void polygon(Mask& m, const Rim& rim) const {
+        for (int i = 0, j = rim.count - 1; i < rim.count && m.good(); j = i++) {
+            UV a = rim.v[j], b = rim.v[i];
+            double u = b.x - a.x, v = b.y - a.y;
+            m.crop({u * y.a - v * x.a, u * y.b - v * x.b, u * (y.c - a.y) - v * (x.c - a.x)});
+        }
+    }
     EHD void hexagon(Mask& m) const {
         // |2x - 1| + |y - 1/2| <= 1 and 0 <= y <= 1.
         m.crop(y);
@@ -165,11 +178,13 @@ struct Projection {
             }
     }
 };
-EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m) {
+EHD void push(const Face& f, const Face& g, Vec d, double dn, Mask& m, const Rim* rims = nullptr) {
     Projection h(f, g, d, dn);
     const Line one{0., 0., 1.};
     m.crop(h.t);
-    if (g.hex)
+    if (g.rim >= 0)
+        h.polygon(m, rims[g.rim]);
+    else if (g.hex)
         h.hexagon(m);
     else {
         m.crop(h.x);

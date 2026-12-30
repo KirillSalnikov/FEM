@@ -160,6 +160,7 @@ int run(const Config& c) {
     if (!c.multilevel()) batch = std::min(batch, c.count);
     Output out(c);
     Buffer<Shape> body(d, 1);
+    Buffer<Rim> rims(d, c.mesh.rims.size());
     Buffer<Face> panels(d, c.mesh.panels.size() + c.mesh.screen.size());
     if (c.mesh.present()) {
         if (c.mesh.screen.empty())
@@ -171,7 +172,8 @@ int run(const Config& c) {
             all.insert(all.end(), c.mesh.screen.begin(), c.mesh.screen.end());
             panels.set(all.data());
         }
-        shape.attach(panels.p, int(c.mesh.panels.size()), c.mesh.req);
+        if (!c.mesh.rims.empty()) rims.set(c.mesh.rims.data());
+        shape.attach(panels.p, int(c.mesh.panels.size()), c.mesh.req, rims.p);
     }
     body.set(&shape);
     if (c.tm.enabled) {
@@ -208,7 +210,8 @@ int run(const Config& c) {
     if (c.mesh.present()) {
         if (c.projected) std::cout << ",\"shadow\":\"" << c.shadow << "\"";
         std::cout << ",\"shape\":\"mesh\",\"faces\":" << c.mesh.polygonCount << ",\"panels\":" << shape.count
-                  << ",\"components\":" << c.mesh.components << ",\"convex\":" << int(c.mesh.convex)
+                  << ",\"merged_faces\":" << c.mesh.rims.size() << ",\"components\":" << c.mesh.components
+                  << ",\"convex\":" << int(c.mesh.convex)
                   << ",\"host_fallback_batches\":" << stats.fallbackBatches
                   << ",\"unit_um\":" << c.sizes.front() * c.lambda / (2. * pi * shape.req)
                   << ",\"mesh_transport\":\""
