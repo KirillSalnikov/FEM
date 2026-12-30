@@ -39,19 +39,37 @@ template <class T> struct Illumination {
     Polar<T>* dest;
     int width, nb, rot, cols;
     bool mirror;
+    int start = 0, stepOrder = 1;
     EHD Polar<T> sum(int i, int lane, int step) const {
         int u = i / width, q = i % width;
-        int order = (q % nb - (mirror ? 0 : nb / 2)) * rot;
+        int order = (start + (q % nb) * stepOrder) * rot;
         auto k = key[u];
         bool flip = mirror && k.m < 0;
         int need = flip ? order - k.m : k.m - order;
         Row row = rows[flip ? k.reflected() : u];
         Polar<T> a{};
         if (row.n) {
-            int offset = need - bands[row.first].m;
-            // Each residue class is contiguous in the band table.
-            if (offset >= 0 && offset % rot == 0 && offset / rot < row.n) {
-                Band b = bands[row.first + offset / rot];
+            int slot;
+            if (stepOrder == 1) {
+                int offset = need - bands[row.first].m;
+                if (offset < 0 || offset % rot != 0) return a;
+                slot = offset / rot;
+            } else {
+                // Reflection stores the rows for negative m_out at
+                // positive m_out, with the opposite frequency sign.
+                int lo = 0, hi = row.n;
+                while (lo < hi) {
+                    int mid = (lo + hi) / 2;
+                    if (bands[row.first + mid].m < need)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                slot = lo;
+                if (slot < row.n && bands[row.first + slot].m != need) return a;
+            }
+            if (slot < row.n) {
+                Band b = bands[row.first + slot];
                 // Reflection followed by the mode sign acts on every
                 // meridian as diag(-1,1), independently of degree, m and
                 // polarization. Use the same packed band for both signs.
@@ -241,7 +259,7 @@ void average(const Matrix<T>& m, const Config& c, Timing& times, std::vector<Mue
     const Plan& p = m.plan;
     Device& d = m.device;
     int rows = size(p.rout), cols = size(p.rin);
-    int nb = p.vertical ? p.span + 1 : 2 * p.span + 1;
+    int nb = p.channels();
     Rule rule(p.polar * (p.horizontal ? 2 : 1));
     Buffer<Polar<T>> inc(d);
     Buffer<Row> index(d, rows);
@@ -255,8 +273,10 @@ void average(const Matrix<T>& m, const Config& c, Timing& times, std::vector<Mue
         int n = std::min(p.polar - base, slab), width = n * nb;
         std::vector<double> beta(rule.angle.begin() + base, rule.angle.begin() + base + n), w(n);
         basis(inc, p.rin, beta, {}, m.layout.columns.data());
-        Illumination<T> job{m.keys.p, index.p, m.bands.p, m.value.p, inc.p,     waves.p,
-                            width,    nb,      p.rot,     cols,      p.vertical};
+        Illumination<T> job{m.keys.p, index.p, m.bands.p,  m.value.p,
+                            inc.p,    waves.p, width,      nb,
+                            p.rot,    cols,    p.vertical, p.part - (p.vertical ? 0 : p.span),
+                            p.parts};
 #ifdef __CUDACC__
         if (!d.cpu && p.rin >= 48 && rows * width <= INT_MAX / 32)
             d.run(32 * rows * width, BandSum<T>{job});
@@ -264,10 +284,14 @@ void average(const Matrix<T>& m, const Config& c, Timing& times, std::vector<Mue
 #endif
             dispatch(d, rows * width, job);
         for (int j = 0; j < n; ++j) w[j] = rule.weight[base + j] * (p.horizontal ? 4. : 2.) * units * units;
-        sum.add(m.keys.p, waves.p, nb, beta, w, p.vertical);
+        // In the reflected half spectrum only the zero frequency is unique.
+        // For a group starting above zero, double every weight.
+        if (p.vertical && p.part)
+            for (auto& x : w) x *= 2.;
+        sum.add(m.keys.p, waves.p, nb, beta, w, p.vertical && !p.part);
     }
     sum.result.get(output.data(), sum.angles);
-    times.mean = ms(start);
+    times.mean += ms(start);
 }
 // Transform only the outgoing argument before squaring the field.
 // There is no incident band limit in this diagnostic. The same incoming

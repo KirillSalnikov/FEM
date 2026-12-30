@@ -48,6 +48,7 @@ Transition matrix (one size, default projected, depth 8)
   --build-only             construct and save the matrix without its average
   --mean-only              construct and average in memory, skip the matrix file
   --nodal-mean             use incident quadrature and analytic roll averaging
+  --order-parts N          assemble disjoint Fourier differences in N passes (--tmatrix --mean-only)
   --check-lin              compute both means on the same rays, write _nodal.csv
   --dry-run                print orders and storage estimate before allocating
                            the default matrix file is <output stem>_T.femt
@@ -131,7 +132,7 @@ struct TRequest {
     bool enabled = false, buildOnly = false, meanOnly = false, dry = false;
     bool nodal = false, checkLin = false;
     bool construct() const { return !(meanOnly && nodal); }
-    int lin = 0, lout = 0, nt = 0, nphi = 0, nout = 0;
+    int lin = 0, lout = 0, nt = 0, nphi = 0, nout = 0, orderParts = 0;
 };
 struct Config {
     TRequest tm;
@@ -240,6 +241,8 @@ struct Config {
                     tm.nphi = val;
                 else
                     tm.nout = val;
+            } else if (k == "--order-parts") {
+                tm.orderParts = integer(next(), 1, 4096);
             } else if (k == "--nodal-mean") {
                 tm.nodal = true;
             } else if (k == "--check-lin") {
@@ -518,6 +521,9 @@ struct Config {
                          (sampling == "prism" || (sampling == "auto" && (scice || fast) && mu == 0.));
             focus = useSymmetry && (sampling == "hollow" || (sampling == "auto" && mu > 0.));
         }
+        if (tm.orderParts && (!tm.enabled || !tm.meanOnly || tm.nodal || tm.buildOnly))
+            throw std::invalid_argument(
+                "--order-parts requires --tmatrix --mean-only with a finite incident expansion");
         if (tm.enabled) {
             if (sweep || fixed || azimuthSet || phiSet || jones || (tm.meanOnly && tm.buildOnly))
                 throw std::invalid_argument("select one T-matrix mode without explicit orientation options");

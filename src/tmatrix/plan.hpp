@@ -13,7 +13,43 @@ struct Plan {
     int rin, rout, nt, np, no, rot;
     bool horizontal, vertical;
     int ni, ph, polar, span;
+    int part = 0, parts = 1;
+    int frequencies() const { return (vertical ? span + 1 : 2 * span + 1); }
+    int channels() const { return 1 + (frequencies() - 1 - part) / parts; }
     double count, bandCount, tileCount;
+    int channel(int output, int input) const {
+        int q = (output - input) / rot;
+        return vertical ? abs(q) : q + span;
+    }
+    bool keep(int output, int input) const { return parts == 1 || channel(output, input) % parts == part; }
+    // A frequency contribution is kept intact for every incident and
+    // outgoing degree. Interleave frequencies to balance memory use.
+    // Count all partitions in one pass without allocating their layouts.
+    std::vector<Plan> partitions(int stride) const {
+        if (stride < 1 || stride > frequencies())
+            throw std::invalid_argument("more partitions than independent azimuth orders");
+        if (stride == 1) return {*this};
+        if (rout > 512 || rin > 2048)
+            throw std::invalid_argument("frequency streaming requires lout <= 512 and lin <= 2048");
+        std::vector<Plan> groups(stride, *this);
+        for (int i = 0; i < stride; i++) {
+            auto& g = groups[i];
+            g.part = i;
+            g.parts = stride;
+            g.count = g.bandCount = g.tileCount = 0.;
+        }
+        for (int m = vertical ? 0 : -rout; m <= rout; m++) {
+            int rows = 2 * (rout - std::max(1, abs(m)) + 1);
+            for (int mi = -rin + residue(m + rin, rot); mi <= rin; mi += rot) {
+                auto& g = groups[channel(m, mi) % stride];
+                int cols = (rin - std::max(1, abs(mi)) + 1) * (horizontal ? 1 : 2);
+                g.count += double(rows) * cols;
+                g.bandCount += rows;
+                g.tileCount += rows * ((cols + 31) / 32);
+            }
+        }
+        return groups;
+    }
     explicit Plan(const Config& c, double req) {
         rot = c.useSymmetry ? (c.mesh.present() ? c.mesh.order : 6) : 1;
         vertical = c.useSymmetry && (!c.mesh.present() || c.mesh.vertical);
@@ -84,7 +120,7 @@ struct Plan {
         return rout <= 512 && int64_t(ni) * ph <= INT_MAX / 2 && 2LL * no * no <= INT_MAX / 4 &&
                int64_t(size(rout)) * no <= INT_MAX && int64_t(size(rout)) * ph <= INT_MAX &&
                (!construct || (rin <= 2048 && count <= INT_MAX && tileCount * 32 <= INT_MAX &&
-                               int64_t(size(rin)) * ni <= INT_MAX));
+                               (parts > 1 || int64_t(size(rin)) * ni <= INT_MAX)));
     }
     void check(bool construct) const {
         if (!indexable(construct))
@@ -133,6 +169,7 @@ struct Layout {
             int first = int(bands.size());
             if (!p.vertical || q.m >= 0) {
                 for (auto b : pattern[group(q)]) {
+                    if (!p.keep(q.m, b.m)) continue;
                     b.row = q.id();
                     b.first = count;
                     count += b.n;

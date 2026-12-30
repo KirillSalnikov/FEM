@@ -29,13 +29,23 @@ inline double payloadBytes(const Config& c, const Plan& p) {
 
 inline int preview(const Config& c, double req) {
     Plan plan(c, req);
+    const int parts = std::max(1, c.tm.orderParts);
+    Plan peak = plan;
+    peak.count = 0.;
+    bool indexable = true;
+    for (const auto& block : plan.partitions(parts)) {
+        indexable &= block.indexable(c.tm.construct());
+        if (block.count > peak.count) peak = block;
+    }
     std::cout << "{\"dry_run\":true,";
     describe(std::cout, c, plan);
+    std::cout << ",\"order_parts\":" << parts
+              << ",\"peak_coefficients\":" << (c.tm.construct() ? peak.count : 0.);
     std::cout << ",\"constructed\":" << int(c.tm.construct()) << ",\"saved\":" << int(!c.tm.meanOnly);
     bool construct = c.tm.construct();
     const double rows = 2. * plan.rout * (plan.rout + 2.);
     const double cols = 2. * plan.rin * (plan.rin + 2.);
-    double matrix = construct ? payloadBytes(c, plan) : 0.;
+    double matrix = construct ? payloadBytes(c, peak) : 0.;
     const double resident = (construct ? matrix - sizeof(int) * cols : 0.) +
                             sizeof(ModeKey) * (construct ? std::max(rows, cols) : rows);
     double build = 0.;
@@ -44,9 +54,11 @@ inline int preview(const Config& c, double req) {
         // Include one polar slab. Device work queues, FFT workspace and
         // variable-size paths can only increase the actual peak.
         build = rows * pair * (plan.no + plan.ph) + 2. * plan.no * plan.no * sizeof(Detector);
-        if (construct) build += (cols * plan.ni + plan.bandCount) * pair + plan.tileCount * sizeof(Tile);
+        if (construct)
+            build +=
+                (cols * (parts > 1 ? 1 : plan.ni) + peak.bandCount) * pair + peak.tileCount * sizeof(Tile);
     }
-    std::cout << ",\"indexable\":" << (plan.indexable(construct) ? "true" : "false")
+    std::cout << ",\"indexable\":" << (indexable ? "true" : "false")
               << ",\"file_payload_bytes\":" << (c.tm.meanOnly ? 0. : matrix)
               << ",\"minimum_buffer_bytes\":" << resident + build << "}\n";
     return 0;
@@ -101,7 +113,9 @@ template <class T, class Output>
 int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, Clock::time_point start) {
     namespace fs = std::filesystem;
     Plan p(c, req);
-    p.check(c.tm.construct());
+    int parts = std::max(1, c.tm.orderParts);
+    auto groups = p.partitions(parts);
+    for (const auto& group : groups) group.check(c.tm.construct());
     if (!c.tm.meanOnly) {
         auto dir = c.output.parent_path();
         if (dir.empty()) dir = ".";
@@ -111,24 +125,38 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
     }
     Timing t;
     Transport stats;
-    Matrix<T> m(d, p, c.tm.construct());
+    double peak = 0.;
     std::vector<Mueller> check(c.tm.checkLin || c.tm.nodal ? c.theta.size() : 0);
     double truncation = 0.;
     double init = ms(start);
-    if (c.n == 1.) {
-        if (m.value.size) m.value.clear();
-    } else
-        assemble(m, c, req, s, t, stats, check);
-    if (!c.tm.meanOnly) {
-        auto before = Clock::now();
-        save(m, c);
-        t.save = ms(before);
+    for (int u = 0; u < parts; ++u) {
+        const auto& sub = groups[u];
+        if (c.tm.construct()) peak = std::max(peak, sub.count);
+        if (parts > 1)
+            std::cerr << "Order partition " << u + 1 << "/" << parts << " (" << sub.count << " entries)\n";
+        Matrix<T> m(d, sub, c.tm.construct());
+        if (c.n == 1.) {
+            if (m.value.size) m.value.clear();
+        } else
+            assemble(m, c, req, s, t, stats, check);
+        if (!c.tm.meanOnly) {
+            auto before = Clock::now();
+            save(m, c);
+            t.save = ms(before);
+        }
+        if (!c.tm.buildOnly && !c.tm.nodal) {
+            if (!u)
+                average(m, c, t, out.sums);
+            else {
+                std::vector<Mueller> a(c.theta.size());
+                average(m, c, t, a);
+                for (size_t j = 0; j < a.size(); j++)
+                    for (int i = 0; i < 16; ++i) out.sums[j].m[i] += a[j].m[i];
+            }
+        }
     }
     if (!c.tm.buildOnly) {
-        if (c.tm.nodal)
-            out.sums = std::move(check);
-        else
-            average(m, c, t, out.sums);
+        if (c.tm.nodal) out.sums = std::move(check);
         if (c.tm.checkLin) {
             Config copy = c;
             copy.output = c.output.parent_path() / (c.output.stem().string() + "_nodal.csv");
@@ -151,6 +179,7 @@ int solve(const Config& c, Device& d, double req, const Shape* s, Output& out, C
     if (stats.remaining) std::cerr << "Fixed depth left " << stats.remaining << " final patches.\n";
     std::cout << "{\"backend\":\"" << (d.cpu ? "cpu" : "cuda") << "\",";
     describe(std::cout, c, p);
+    std::cout << ",\"order_parts\":" << parts << ",\"peak_coefficients\":" << peak;
     if (c.tm.checkLin) std::cout << ",\"input_projection_delta\":" << truncation;
     std::cout << ",\"constructed\":" << int(c.tm.construct()) << ",\"nodal\":" << int(c.tm.nodal)
               << ",\"nodal_ms\":" << t.nodal;

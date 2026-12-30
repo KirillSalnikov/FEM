@@ -422,6 +422,9 @@ def transition(cpu, gpu=None):
                  ["--tmatrix", "--nt", 9], ["--tmatrix", "--nout", 8],
                  ["--tmatrix", "--fullauto"], ["--tmatrix", "--jones"],
                  ["--tmatrix", "--nodal-mean", "--check-lin"],
+                 ["--tmatrix", "--order-parts", 2],
+                 ["--tmatrix", "--order-parts", 10, "--mean-only"],
+                 ["--tmatrix", "--order-parts", 2, "--mean-only", "--nodal-mean"],
                  ["--tmatrix", "--mean-only", "--build-only"]):
         run(cpu, *base, *args, fail=True)
 
@@ -429,6 +432,12 @@ def transition(cpu, gpu=None):
         return run(exe, *base, "--tmatrix", *args)[:2]
 
     info, direct = simulate(cpu)
+    for exe in (cpu, gpu):
+        if not exe:
+            continue
+        meta, partial = simulate(exe, "--mean-only", "--order-parts", 3, "--check-lin")
+        require(compare(direct, partial) < 1.e-6 and meta["order_parts"] == 3 and
+                0 < meta["peak_coefficients"] < meta["stored_coefficients"], "partitioned Fourier mean")
     no_sym, general = simulate(cpu, "--symmetry", "none", "--mean-only")
     require(info["incidences"] * 24 == no_sym["incidences"] and
             compare(direct, general) < 2e-7, "T-matrix symmetry")
@@ -453,6 +462,12 @@ def transition(cpu, gpu=None):
         mixed = preview("--ka", "10000", "--scice-column", "--precision", "mixed")
         require(mixed["coefficient_bytes"] == 8 and
                 2 * mixed["value_bytes"] == large["value_bytes"], "preview CUDA from CPU")
+        band = ["--ka", "200", "--scice-column", "--mean-only", "--lin", "512",
+                "--lout", "314", "--precision", "mixed"]
+        full, streamed = preview(*band), preview(*band, "--order-parts", "3")
+        require(not full["indexable"] and streamed["indexable"] and
+                full["value_bytes"] == streamed["value_bytes"] and
+                streamed["minimum_buffer_bytes"] < 15*2**30, "invalid streaming limits")
         nodal = preview("--ka", "40", "--scice-column", "--nodal-mean", "--mean-only")
         require(not nodal["constructed"] and nodal["file_payload_bytes"] == 0,
                 "nodal diagnostic should not allocate T coefficients")

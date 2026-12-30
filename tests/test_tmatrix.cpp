@@ -74,6 +74,49 @@ static void mean() {
     std::cout << "T-matrix mean vs direct SO(3) quadrature " << worst << "\n";
     check(worst < 2.e-12, "wrong scattering-plane convention or orientation weights");
 }
+static void partitions() {
+    char arg0[] = "test", arg1[] = "--ka", arg2[] = "2";
+    char* argv[] = {arg0, arg1, arg2};
+    Config c(3, argv);
+    c.tm.lin = 10;
+    c.tm.lout = 8;
+    c.theta = {0., 27., 90., 111., 180.};
+    Device d(true);
+    for (bool sym : {false, true}) {
+        c.useSymmetry = sym;
+        t::Plan p(c, 1.);
+        auto simulate = [&](int parts) {
+            std::vector<Mueller> result(c.theta.size());
+            double entries = 0.;
+            int frequencies = 0;
+            for (const auto& part : p.partitions(parts)) {
+                t::Matrix<double> m(d, part);
+                entries += m.value.size;
+                frequencies += part.channels();
+                for (auto band : m.layout.bands)
+                    for (int j = 0; j < band.n; j++) {
+                        int col = m.layout.columns[band.col + j];
+                        int id = col + band.row * t::size(c.tm.lin);
+                        m.value.p[band.first + j] = {sin(.32 * id), cos(.37 * id)};
+                    }
+                std::vector<Mueller> value(c.theta.size());
+                t::Timing time;
+                t::average(m, c, time, value);
+                for (size_t j = 0; j < result.size(); j++)
+                    for (int i = 0; i < 16; ++i) result[j].m[i] += value[j].m[i];
+            }
+            check(entries == p.count && frequencies == p.frequencies(), "incomplete frequency partition");
+            return result;
+        };
+        auto ref = simulate(1);
+        for (int parts : {2, 3, 4}) {
+            auto result = simulate(parts);
+            for (size_t j = 0; j < ref.size(); j++)
+                for (int i = 0; i < 16; ++i)
+                    check(std::abs(result[j].m[i] - ref[j].m[i]) < 2.e-12 * ref[j].m[0], "partitioned mean");
+        }
+    }
+}
 static void orthogonality() {
     int L = 12;
     t::Rule rule(L + 1);
@@ -129,6 +172,7 @@ static void rotations() {
     }
 }
 int main() {
+    partitions();
     rotations();
     reflection();
     orthogonality();

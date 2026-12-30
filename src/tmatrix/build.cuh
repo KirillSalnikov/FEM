@@ -31,7 +31,7 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     const Plan& p = m.plan;
     Device& d = m.device;
     bool construct = c.tm.construct();
-    bool direct = c.tm.nodal || c.tm.checkLin;
+    bool direct = c.tm.nodal || (c.tm.checkLin && p.part == 0);
     int rows = size(p.rout), cols = construct ? size(p.rin) : 0, width = 2 * p.no * p.no;
     const auto& layout = m.layout;
     int nb = int(layout.bands.size());
@@ -48,7 +48,7 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     Buffer<Polar<T>> bi(d), bo(d);
     // Each illumination band reads consecutive degrees in its own order.
     // Permute the input meridians once, outside the projection over rows.
-    if (construct) basis(bi, p.rin, ti.angle, ti.weight, layout.columns.data());
+    if (construct && p.parts == 1) basis(bi, p.rin, ti.angle, ti.weight, layout.columns.data());
     basis(bo, p.rout, to.angle, to.weight);
 
     Buffer<Complex<T>> pw(d);
@@ -71,8 +71,9 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
     // Slabs only partition the polar quadrature. The FFT of a complete
     // circle and the contributions of a single incident wave stay together.
     size_t available = d.budget - d.reserved;
-    size_t slabBytes = (size_t(rows) * p.ph + nb) * sizeof(Polar<T>);
+    size_t slabBytes = (size_t(rows) * p.ph + nb + (p.parts > 1 ? cols : 0)) * sizeof(Polar<T>);
     int maxPolar = std::min({p.ni, INT_MAX / std::max(nb, 1), INT_MAX / rows / p.ph});
+    if (p.parts > 1) maxPolar = std::min(maxPolar, INT_MAX / cols);
     int slab = int(std::min<size_t>(maxPolar, available / 2 / slabBytes));
     if (nodal) slab = std::min(slab, nodal->capacity(p.ph, p.ni, size_t(nb) * sizeof(Polar<T>)));
     if (!slab) throw std::runtime_error("insufficient memory for one T-matrix slab");
@@ -188,12 +189,17 @@ void assemble(Matrix<T>& m, const Config& c, double req, const Shape* model, Tim
         }
         start = Clock::now();
         if (construct) {
+            if (p.parts > 1) {
+                std::vector<double> angles(ti.angle.begin() + base, ti.angle.begin() + base + nr);
+                std::vector<double> weights(ti.weight.begin() + base, ti.weight.begin() + base + nr);
+                basis(bi, p.rin, angles, weights, layout.columns.data());
+            }
             dispatch(d, nb * nr,
                      IncidentFourier<T>{waves.p, m.keys.p, m.bands.p, phi.p, partial.p, nr, p.ph, freq,
                                         p.vertical});
             dispatch(d, cells(int64_t(tiles.size) * 32),
-                     IncidentPolar<T>{partial.p, bi.p + base * cols, m.bands.p, tiles.p, m.value.p, nr, cols,
-                                      base != 0});
+                     IncidentPolar<T>{partial.p, bi.p + (p.parts == 1 ? base * cols : 0), m.bands.p, tiles.p,
+                                      m.value.p, nr, cols, base != 0});
             d.sync();
             times.projectIn += ms(start);
         }
