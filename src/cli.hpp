@@ -66,6 +66,10 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --lattice balanced|extended|mbs|owen   rank-1 or Owen-Sobol (default balanced)
   --allocation shared|individual    grow all active rows together or separately (shared)
   --mirror-control          specular control on prism walls or exposed mesh faces
+  --pair-control N          analytic beam pairs on a solid prism, N pilot bins
+                            per angle (try 128, implies --mirror-control)
+  --pair-depth N            pilot reflection cap (default min(6,low depth))
+  --pair-fine-depth N       build a separate pilot for higher levels
   --restore-weak            add a paired level without flux and aperture screens
                             to --fast --fullauto (keeps --cutoff and depth)
   --sampling auto|uniform|hollow|prism|beams   importance density (auto)
@@ -147,6 +151,7 @@ struct Config {
     TRequest tm;
     bool adaptive = false, saveReplicas = false, focus = false;
     int maxSamples = 131072, lowDepth = 4, minRestored = 0;
+    int pairBins = 0, pairDepth = -1, pairFineDepth = -1;
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
     bool minimumPlan = false;
@@ -438,6 +443,15 @@ struct Config {
                 if (allocation != "individual" && allocation != "shared")
                     throw std::invalid_argument("expected shared or individual allocation");
                 individual = allocation == "individual";
+            } else if (k == "--pair-control") {
+                mlSetting = mirrorControl = true;
+                pairBins = integer(next(), 1, 4096);
+            } else if (k == "--pair-depth") {
+                mlSetting = true;
+                pairDepth = integer(next(), 0, 64);
+            } else if (k == "--pair-fine-depth") {
+                mlSetting = true;
+                pairFineDepth = integer(next(), 0, 64);
             } else if (k == "--mirror-control") {
                 mlSetting = mirrorControl = true;
             } else if (k == "--sampling") {
@@ -512,7 +526,12 @@ struct Config {
             throw std::invalid_argument("expected auto, whole or split caps");
         if (caps == "whole" && mu != 0.) throw std::invalid_argument("whole caps require a solid column");
         wholeCaps = !mesh.present() && mu == 0. &&
-                    (caps == "whole" || (caps == "auto" && (scice || fast || tm.enabled || tirCycles > 0)));
+                    (caps == "whole" ||
+                     (caps == "auto" && (scice || fast || tm.enabled || tirCycles > 0 || pairBins)));
+        if ((pairDepth >= 0 || pairFineDepth >= 0) && !pairBins)
+            throw std::invalid_argument("pilot depths require --pair-control");
+        if (pairBins && !wholeCaps)
+            throw std::invalid_argument("--pair-control requires a built-in solid prism with whole caps");
         if (minRestored && (!adaptive || !restore || !powerOfTwo(minRestored) || minRestored > maxSamples))
             throw std::invalid_argument("--min-restored needs --fullauto --restore-weak and a power of two "
                                         "within --max-orientations");
@@ -541,6 +560,11 @@ struct Config {
             if (!explicitDepth && !cap) {
                 automatic = false;
                 depth = 24;
+            }
+            if (pairBins) {
+                if (pairDepth < 0) pairDepth = std::min(6, lowDepth);
+                if (pairDepth > depth || pairFineDepth > depth)
+                    throw std::invalid_argument("pilot depth exceeds --depth");
             }
             if (depth < lowDepth) throw std::invalid_argument("low depth exceeds final depth");
             if (!phiSet) azimuths = 64;

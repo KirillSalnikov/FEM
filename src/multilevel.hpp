@@ -4,6 +4,7 @@
 #include "prism.cuh"
 #include "occlusion.cuh"
 #include "checkpoint.hpp"
+#include "pair_average.hpp"
 #include <chrono>
 #include <iomanip>
 #include <omp.h>
@@ -70,8 +71,11 @@ class Integrator {
     double kH, units;
     Lattice lattice;
     AzimuthProposal azimuth;
+    PairControl pairs, finePairs;
     bool usePrism() const { return c.wholeCaps && c.projected; }
-    MirrorControl mirror(int i, std::vector<MirrorFacet>& facets) const {
+    MirrorControl mirror(int level, int i, std::vector<MirrorFacet>& facets) const {
+        if (level > 0 && !finePairs.controls.empty()) return finePairs.controls[i];
+        if (!pairs.controls.empty()) return pairs.controls[i];
         if (c.mirrorControl && c.mesh.present())
             return MirrorControl::mesh(kH, c.mesh.panels, c.n, c.theta[i], facets);
         return c.mirrorControl ? MirrorControl::prism(kH, c.diameter, c.n, c.theta[i]) : MirrorControl{};
@@ -81,15 +85,15 @@ class Integrator {
 
     // Host reference for small plans. Keep the angles and normalization
     // identical, using FP64 for both the aperture and the coherent sum.
-    void integrateHost(const FarField& far, const std::vector<int>& ids, const std::vector<Light>& sun,
-                       const std::vector<Rotation>& rot, Mueller* sums) const {
+    void integrateHost(int level, const FarField& far, const std::vector<int>& ids,
+                       const std::vector<Light>& sun, const std::vector<Rotation>& rot, Mueller* sums) const {
         int nt = int(ids.size());
         Radiation job{far.shape, far.rows, far.src.p, nullptr, nullptr, nullptr, 0, 0, kH};
 #pragma omp parallel for schedule(dynamic)
         for (int j = 0; j < nt; ++j) {
             double theta = c.theta[ids[j]] * pi / 180.;
             std::vector<MirrorFacet> facets;
-            const MirrorControl cv = mirror(ids[j], facets);
+            const MirrorControl cv = mirror(level, ids[j], facets);
             const double scale = kH * kH / (4. * pi) * units;
             const int count = (c.theta[ids[j]] == 0. || c.theta[ids[j]] == 180.) ? 1 : c.azimuths;
             for (size_t i = 0; i < sun.size(); ++i) {
@@ -102,10 +106,10 @@ class Integrator {
                     Detector det = Detector::make(sun[i], theta, c.prismFocus ? atan2(sp, cp) : phi);
                     Jones a = job.integrate(far.begin[i], far.begin[i + 1], det);
                     auto m = Mueller::from(det.finish(a, kH) * Z{units, 0.});
-                    if (cv.gain > 0.) cv.correct(m, -scale * scale * cv.spike(sun[i].d, det.d));
+                    if (cv.gain > 0.) cv.remove(m, sun[i].d, det.d, scale * scale);
                     for (int e = 0; e < 16; ++e) dest.m[e] += m.m[e] * (r.weight * w) / count;
                 }
-                if (cv.gain > 0.) cv.correct(dest, scale * scale * cv.mean);
+                if (cv.gain > 0.) cv.restore(dest, scale * scale);
             }
         }
     }
@@ -128,7 +132,7 @@ class Integrator {
         std::vector<View> views;
         for (int j = 0; j < nt; ++j) {
             views.push_back(View::at(c.theta[ids[j]], j));
-            views.back().cv = mirror(ids[j], active);
+            views.back().cv = mirror(id, ids[j], active);
             if (facets.size() + active.size() > size_t(INT_MAX))
                 throw std::runtime_error("too many specular controls, reduce --theta-points");
             facets.insert(facets.end(), active.begin(), active.end());
@@ -172,7 +176,7 @@ class Integrator {
             d.sync();
             times.prepare += ms(start);
             start = Clock::now();
-            if (d.cpu) integrateHost(far, ids, lights, rot, sums.p);
+            if (d.cpu) integrateHost(id, far, ids, lights, rot, sums.p);
 #ifdef __CUDACC__
             else {
                 // One azimuth suffices on axis. The Stokes rotation is
@@ -380,7 +384,8 @@ class Integrator {
           units(c.dimensionless ? 1. : c.lambda / (2 * pi)),
           lattice(c.seed, 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus, c.mbsLattice,
                   c.extendedLattice, c.domain, c.owen),
-          azimuth{c.prismFocus ? kH : 0., c.diameter, c.n}, rows(c.theta.size()), data(d),
+          azimuth{c.prismFocus ? kH : 0., c.diameter, c.n}, pairs(c, d, shape, kH),
+          finePairs(c, d, shape, kH, true), rows(c.theta.size()), data(d),
           levels{{c.lowDepth, c.batch || d.cpu ? batch : std::min(4096, 32 * batch), c.coarseFlux,
                   c.coarseAperture},
                  {c.midDepth, c.batch || d.cpu ? batch : std::min(1024, 8 * batch), c.midFlux, c.midAperture},
@@ -542,6 +547,11 @@ class Integrator {
             << (c.restore ? 4
                 : c.three ? 3
                           : 2);
+        if (c.pairBins)
+            out << ",\"pair_bins\":" << c.pairBins << ",\"pair_depth\":" << c.pairDepth
+                << ",\"pair_fine_depth\":" << c.pairFineDepth
+                << ",\"pair_cells\":" << (pairs.rays.size + finePairs.rays.size)
+                << ",\"pair_ms\":" << (pairs.setupMs + finePairs.setupMs);
         if (c.restore)
             out << ",\"restore_weak\":true,\"max_restored_count\":" << maxima[3]
                 << ",\"restored_batch\":" << levels[3].batch << ",\"min_restored\":" << c.minRestored;

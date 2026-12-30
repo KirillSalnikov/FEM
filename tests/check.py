@@ -46,6 +46,38 @@ def compare(lhs, rhs):
     return worst
 
 
+def pair_control(*binaries):
+    # With matching prefixes, an extra pilot on the intermediate level
+    # must cancel exactly. Keep the two pilots' flux thresholds identical.
+    with tempfile.TemporaryDirectory() as work:
+        plan = Path(work) / "pairs.csv"
+        plan.write_text("theta_deg,N_level0,N_level1,N_level2,phi_points\n" +
+                        "".join(f"{angle},16,16,16,8\n" for angle in [0, 27, 90, 130, 168, 179.9, 180]))
+        opts = ["--scice-column", "--ka", 1000, "--ri", 1.3116, 0,
+                "--orientation-plan", plan, "--fast", "--depth", 8,
+                "--low-depth", 4, "--mid-depth", 7, "--precision", "double",
+                "--coarse-flux", 1e-5, "--coarse-aperture", 2e-5,
+                "--mid-flux", 1e-5, "--mid-aperture", 2e-5, "--pair-control", 16]
+        for j, binary in enumerate(binaries):
+            meta, out, _ = run(binary, *opts, "--pair-depth", 4, "--pair-fine-depth", 7)
+            require(meta["pair_cells"] > 0 and meta["pair_bins"] == 16 and meta["mirror_control"],
+                    "pair pilot missing")
+            require(meta["pair_depth"] == 4 and meta["pair_fine_depth"] == 7, "pilot depths")
+            one, same, _ = run(binary, *opts, "--pair-depth", 7)
+            require(meta["pair_cells"] == 2 * one["pair_cells"], "pair table size")
+            require(compare(out, same) < 3e-8, "pair controls fail to telescope")
+            if j == 0:
+                reference = out
+            else:
+                require(compare(out, reference) < 3e-8, "pair controls CPU/CUDA")
+        for extra in [("--pair-depth", 2), ("--pair-fine-depth", 4), ("--pair-control", 0),
+                      ("--pair-control", 4, "--caps", "split"),
+                      ("--pair-control", 4, "--diffraction", "surface"),
+                      ("--pair-control", 4, "--pair-depth", 9)]:
+            run(binaries[0], *opts[:-2], *extra, fail=True)
+        run(binaries[0], "--mu", .8, "--ka", 1000, "--fullauto", "--pair-control", 16, fail=True)
+
+
 def tir_orbits(*binaries):
     # Near horizontal incidence the backscatter proposal routinely
     # visits deep orbits. Keep the same physical depth and cutoffs.
@@ -249,6 +281,7 @@ def checkpoint(cpu):
         attempt("overwrite",16,1,"--checkpoint",path)
         attempt("mismatch",16,1,"--resume",path,"--seed",33)
         attempt("changed-generator",16,1,"--resume",path,"--lattice","extended")
+        attempt("changed-pilot",16,1,"--resume",path,"--pair-control",8)
         attempt("changed-allocation",16,1,"--resume",path,"--allocation","individual")
         grown,g=attempt("grown",32,3,"--resume",path)
         straight,h=attempt("straight",32,3)
@@ -730,6 +763,7 @@ def main():
                   "parallel steps", gpuinfo["parallel_steps"])
             require(min(cpuinfo["depth"], gpuinfo["depth"]) > 500, "deep trace missing")
             require(gpuinfo["parallel_steps"] and worst < 2e-7, "GPU transport or diffraction")
+    pair_control(*sys.argv[1:])
     tir_orbits(*sys.argv[1:])
     transition(*sys.argv[1:])
     meshes(*sys.argv[1:])

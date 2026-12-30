@@ -2,10 +2,9 @@
 #include "diffraction.hpp"
 #include <vector>
 
+#include "pair_packet.hpp"
+
 namespace eik {
-EHD double specSinc(double x) {
-    return fabs(x) < 1.e-5 ? 1. - x * x / 6. : sin(x) / x;
-}
 // The integral of the central Fraunhofer lobe can be subtracted
 // analytically in the tangent coordinates of a triangle or a
 // parallelogram. Only complete faces on the supporting hull are used.
@@ -56,6 +55,8 @@ struct MirrorControl {
     double a, b, inverseChord, gain, intensity, polarization, coherence, mean;
     const MirrorFacet* facets = nullptr;
     int count = 0;
+    RingTable echo{};
+    Mueller expectation{};
     static MirrorControl mesh(double kH, const std::vector<Face>& faces, double index, double theta,
                               std::vector<MirrorFacet>& active) {
         double h = sin(theta * pi / 360.);
@@ -105,6 +106,31 @@ struct MirrorControl {
         if (t >= 4. * pi) return 0.;
         double g = specSinc(t) * specSinc(v);
         return g * g * sqrt(fmax(0., 1. - u * u - q.z * q.z));
+    }
+    EHD void remove(Mueller& m, Vec d, Vec s, double factor = 1.) const {
+        if (!echo.bins) {
+            correct(m, -factor * spike(d, s));
+            return;
+        }
+        Jones wave{};
+        double jac;
+        constexpr int active[8] = {0, 1, 4, 5, 10, 11, 14, 15};
+        if (echo.sample(d, s, wave, jac)) {
+            auto cv = Mueller::from(wave);
+            for (int j = 0; j < 8; ++j) m.m[active[j]] -= factor * jac * cv.m[active[j]];
+        }
+        if (echo.turns && echo.turnSample(d, s, wave, jac)) {
+            auto cv = Mueller::from(wave);
+            for (int j = 0; j < 8; ++j) m.m[active[j]] -= factor * jac * cv.m[active[j]];
+        }
+    }
+    EHD void restore(Mueller& m, double factor) const {
+        if (!echo.bins) {
+            correct(m, factor * mean);
+            return;
+        }
+        constexpr int active[8] = {0, 1, 4, 5, 10, 11, 14, 15};
+        for (int j = 0; j < 8; ++j) m.m[active[j]] += factor * expectation.m[active[j]];
     }
     EHD void correct(Mueller& m, double value) const {
         const double w = gain * value;

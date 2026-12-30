@@ -29,6 +29,7 @@ inline std::string runIdentity(const Config& c) {
     if (c.owen) s << "-owen";
     if (c.extendedLattice) s << "-e";
     if (c.mirrorControl) s << "-m";
+    if (c.pairBins) s << "-pairs-v1-" << c.pairBins << '-' << c.pairDepth << '-' << c.pairFineDepth;
     if (c.beamFocus) s << "-b1";
     if (c.individual) s << "-i";
     s << ' ' << std::hexfloat << c.n << ' ' << c.mu << ' ' << c.diameter << ' ' << c.sizes.front() << ' '

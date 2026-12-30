@@ -202,7 +202,7 @@ __device__ __forceinline__ void finishWarp(double* v, int lane, const Rotation& 
         if (r.cv.gain > 0.) {
             // Add the exact integral once, without the proposal weights.
             Mueller plus{};
-            r.cv.correct(plus, r.cv.mean * double(samples) / rot.weight);
+            r.cv.restore(plus, double(samples) / rot.weight);
             for (int h = 0; h < terms; h++) v[h] += plus.m[col[h]];
         }
 #pragma unroll
@@ -233,7 +233,7 @@ template <bool mirror> struct ReduceMueller {
             double c = det[k].cp, s = det[k].sp;
             Mueller m = mixed ? stokes32<mirror>(j[k], c, s)
                               : Mueller::from(j[k] * Jones{{c, 0}, {-s, 0}, {s, 0}, {c, 0}});
-            if (r.cv.gain > 0.) r.cv.correct(m, -r.cv.spike(lights[a].d, det[k].d));
+            if (r.cv.gain > 0.) r.cv.remove(m, lights[a].d, det[k].d);
 #pragma unroll
             for (int h = 0; h < terms; ++h) v[h] += m.m[col[h]] * (wt ? wt[k] : 1.);
         }
@@ -283,7 +283,7 @@ template <bool mirror, int angular> struct ApertureAverage {
         Jones j{};
         for (int t = offsets[pose]; t < end; t += 64) j = j + integrate32<true>(pack, t, min(t + 64, end), d);
         auto m = stokes32<mirror>(j, c, s);
-        if (g.cv.gain > 0.) g.cv.correct(m, -g.cv.spike(l.d, d.d));
+        if (g.cv.gain > 0.) g.cv.remove(m, l.d, d.d);
         constexpr int col[16] = {0, 1, 4, 5, 10, 11, 14, 15, 2, 3, 6, 7, 8, 9, 12, 13};
         constexpr int terms = mirror ? 8 : 16;
 
