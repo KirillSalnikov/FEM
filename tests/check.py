@@ -397,6 +397,17 @@ def transition(cpu, gpu=None):
             _, a, _ = run(cpu, *args)
             _, b, _ = run(gpu, *args)
             require(compare(a, b) < 2e-7, "mesh projection")
+        # Exercise the warp sum, batched rotations and circular channels
+        # on a small object where a separate double host run is inexpensive.
+        for shape, lin, lout in [(["--mu", 0], 48, 24), (["--obj", "examples/tetra.obj"], 7, 12)]:
+            args = ["--ka", 4, *shape, "--depth", 2, "--tmatrix", "--check-lin", "--mean-only",
+                    "--lin", lin, "--lout", lout, "--theta-points", 9]
+            host, expected, _ = run(cpu, *args)
+            for precision, eps in (("double", 2e-7), ("mixed", 3e-4)):
+                info, actual, _ = run(gpu, *args, "--precision", precision)
+                require(compare(expected, actual) < eps, "batched polar contractions")
+                require(abs(info["input_projection_delta"]-host["input_projection_delta"]) < eps,
+                        "check-lin via circular channels")
     print("T-matrix checks passed")
 
 

@@ -10,8 +10,8 @@
 
 ## Быстрый старт
 
-Для CPU нужны GNU Make, C++17 и OpenMP. Для CUDA дополнительно нужен
-`nvcc`, cuFFT и совместимый с CUDA компилятор C++. Сборка не требует MBS-fast.
+Для CPU нужны GNU Make, C++17 и OpenMP. Для CUDA дополнительно нужны
+`nvcc`, cuFFT, cuBLAS и совместимый с CUDA компилятор C++. Сборка не требует MBS-fast.
 
 ```bash
 git clone https://github.com/KirillSalnikov/FEM.git

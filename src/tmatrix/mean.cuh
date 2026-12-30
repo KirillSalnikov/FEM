@@ -1,6 +1,7 @@
 #pragma once
 #include "kernels.cuh"
 #include "rotation.hpp"
+#include "helicity.cuh"
 #include "../multilevel.hpp"
 
 namespace eik::tm {
@@ -38,7 +39,7 @@ template <class T> struct Illumination {
     Polar<T>* dest;
     int width, nb, rot, cols;
     bool mirror;
-    EHD void operator()(int i) const {
+    EHD Polar<T> sum(int i, int lane, int step) const {
         int u = i / width, q = i % width;
         int order = (q % nb - (mirror ? 0 : nb / 2)) * rot;
         auto k = key[u];
@@ -55,16 +56,40 @@ template <class T> struct Illumination {
                 // meridian as diag(-1,1), independently of degree, m and
                 // polarization. Use the same packed band for both signs.
                 int off = (q / nb) * cols + b.col;
-                for (int j = 0; j < b.n; ++j) a = a + y[off + j].conj() * value[b.first + j];
+                for (int j = lane; j < b.n; j += step) a = a + y[off + j].conj() * value[b.first + j];
                 if (flip) {
                     a.p = a.p * T(-k.sign());
                     a.s = a.s * T(k.sign());
                 }
             }
         }
-        dest[i] = a;
+        return a;
+    }
+    EHD void operator()(int i) const { dest[i] = sum(i, 0, 1); }
+};
+// A warp reads consecutive degrees of the same (row,m_in) band, including
+// the corresponding azimuth-zero input harmonics in their packed order.
+#ifdef __CUDACC__
+template <class T> struct BandSum {
+    Illumination<T> input;
+    EHD void operator()(int idx) const {
+#ifdef __CUDA_ARCH__
+        int lane = idx & 31, i = idx / 32;
+        Polar<T> a = input.sum(i, lane, 32);
+#pragma unroll
+        for (int s = 16; s; s /= 2) {
+            a.p.r += __shfl_down_sync(0xffffffffu, a.p.r, s);
+            a.p.i += __shfl_down_sync(0xffffffffu, a.p.i, s);
+            a.s.r += __shfl_down_sync(0xffffffffu, a.s.r, s);
+            a.s.i += __shfl_down_sync(0xffffffffu, a.s.i, s);
+        }
+        if (!lane) input.dest[i] = a;
+#else
+        (void)idx;
+#endif
     }
 };
+#endif
 // Apply d^l(beta)^T separately to the two polarizations.
 template <class T> struct Rotate {
     const ModeKey* key;
@@ -143,6 +168,9 @@ template <class T> struct RollAverage {
     Buffer<Inclination> args;
     Buffer<double> logfac;
     Buffer<Mueller> result;
+#ifdef __CUDACC__
+    BatchCoherence<T> dense;
+#endif
     RollAverage(Device& d, const Plan& p, const Config& c)
         : d(d), p(p), L(p.rout), rows(size(L)), angles(int(c.theta.size())), stride(dStart(L + 1)), det(d),
           coeff(d), rotation(d), weights(d), args(d), logfac(d, d.cpu ? 0 : 2 * L + 1), result(d, angles) {
@@ -187,7 +215,16 @@ template <class T> struct RollAverage {
                   Develop<T>{args.p, logfac.p, rotation.p, L, stride});
         }
         weights.set(w.data());
-        dispatch(d, rows * width, Rotate<T>{key, rotation.p, waves, coeff.p, stride, width, nb});
+#ifdef __CUDACC__
+        if (!d.cpu && L >= 24 && width <= INT_MAX / 8)
+            dense.blas.rotate(L, n, nb, stride, waves, rotation.p, coeff.p);
+        else
+#endif
+            dispatch(d, rows * width, Rotate<T>{key, rotation.p, waves, coeff.p, stride, width, nb});
+#ifdef __CUDACC__
+        if (!d.cpu && dense.run(d, coeff.p, det.p, weights.p, result.p, L, rows, width, nb, angles, mirror))
+            return;
+#endif
         Parseval<T> sum{coeff.p, det.p, weights.p, result.p, L, rows, width, nb, mirror};
         if (d.cpu) {
 #pragma omp parallel for schedule(static)
@@ -218,9 +255,14 @@ void average(const Matrix<T>& m, const Config& c, Timing& times, std::vector<Mue
         int n = std::min(p.polar - base, slab), width = n * nb;
         std::vector<double> beta(rule.angle.begin() + base, rule.angle.begin() + base + n), w(n);
         basis(inc, p.rin, beta, {}, m.layout.columns.data());
-        dispatch(d, rows * width,
-                 Illumination<T>{m.keys.p, index.p, m.bands.p, m.value.p, inc.p, waves.p, width, nb, p.rot,
-                                 cols, p.vertical});
+        Illumination<T> job{m.keys.p, index.p, m.bands.p, m.value.p, inc.p,     waves.p,
+                            width,    nb,      p.rot,     cols,      p.vertical};
+#ifdef __CUDACC__
+        if (!d.cpu && p.rin >= 48 && rows * width <= INT_MAX / 32)
+            d.run(32 * rows * width, BandSum<T>{job});
+        else
+#endif
+            dispatch(d, rows * width, job);
         for (int j = 0; j < n; ++j) w[j] = rule.weight[base + j] * (p.horizontal ? 4. : 2.) * units * units;
         sum.add(m.keys.p, waves.p, nb, beta, w, p.vertical);
     }
