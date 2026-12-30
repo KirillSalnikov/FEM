@@ -73,6 +73,10 @@ Isotropic orientation integration (one size, default projected, depth 24)
                             per family (try 64-128, implies --mirror-control)
   --pair-depth N            pilot reflection cap (default min(6,low depth))
   --pair-fine-depth N       build a separate pilot for higher levels
+  --pair-corners auto|on|off
+                            mesh paths near backscatter (170..180 deg)
+                            auto on assemblies with --pair-fine-depth >=3
+                            try --pair-control 32 --pair-fine-depth 4
   --restore-weak            add a paired level without flux and aperture screens
                             to --fast --fullauto (keeps --cutoff and depth)
   --sampling auto|uniform|hollow|prism|cone|beams   importance density (auto)
@@ -155,6 +159,7 @@ struct Config {
     bool adaptive = false, saveReplicas = false, focus = false;
     int maxSamples = 131072, lowDepth = 4, minRestored = 0;
     int pairBins = 0, pairDepth = -1, pairFineDepth = -1;
+    int pairCorners = -1;
     double target = .01, coarseFlux = 0., coarseAperture = 0.;
     std::string plan;
     bool minimumPlan = false;
@@ -167,6 +172,10 @@ struct Config {
     int midDepth = -1;
     double midFlux = 1.e-5, midAperture = 2.e-5;
     std::vector<Counts> counts;
+    bool cornerPairs() const {
+        return pairBins && mesh.present() && mesh.panels.size() <= 256 &&
+               (pairCorners == 1 || (pairCorners < 0 && !mesh.neighbors.empty() && pairFineDepth >= 3));
+    }
     bool multilevel() const { return adaptive || !plan.empty(); }
     void readPlan() {
         std::ifstream in(plan);
@@ -462,6 +471,12 @@ struct Config {
             } else if (k == "--pair-control") {
                 mlSetting = mirrorControl = true;
                 pairBins = integer(next(), 1, 4096);
+            } else if (k == "--pair-corners") {
+                mlSetting = true;
+                auto mode = next();
+                if (mode != "auto" && mode != "on" && mode != "off")
+                    throw std::invalid_argument("expected auto, on or off for --pair-corners");
+                pairCorners = mode == "auto" ? -1 : int(mode == "on");
             } else if (k == "--pair-depth") {
                 mlSetting = true;
                 pairDepth = integer(next(), 0, 64);
@@ -548,6 +563,9 @@ struct Config {
         wholeCaps = !mesh.present() && mu == 0. &&
                     (caps == "whole" ||
                      (caps == "auto" && (scice || fast || tm.enabled || tirCycles > 0 || pairBins)));
+        if (pairCorners == 1 && (!pairBins || !mesh.present() || mesh.panels.size() > 256))
+            throw std::invalid_argument(
+                "--pair-corners on requires --pair-control and a mesh with up to 256 panels");
         if ((pairDepth >= 0 || pairFineDepth >= 0) && !pairBins)
             throw std::invalid_argument("pilot depths require --pair-control");
         if (pairBins && !wholeCaps && mu == 0. && !mesh.present())
@@ -584,6 +602,8 @@ struct Config {
             }
             if (pairBins) {
                 if (pairDepth < 0) pairDepth = std::min(6, lowDepth);
+                if (pairCorners == 1 && std::max(pairDepth, pairFineDepth) < 3)
+                    throw std::invalid_argument("--pair-corners on needs a pilot depth of at least 3");
                 if (pairDepth > depth || pairFineDepth > depth)
                     throw std::invalid_argument("pilot depth exceeds --depth");
             }

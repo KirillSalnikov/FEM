@@ -7,6 +7,145 @@ struct SlabPilot {
     std::vector<SlabChart> orbit;
     double width, height, area;
     int tilt = -1;
+    int turn = 0;
+    bool reverseSymmetry = false;
+    // A perpendicular pair of planes rotates directions by pi around
+    // their intersection. Opposite axes specify the same rotation.
+    static void axes(std::vector<SlabPilot>& out, const Mesh& mesh, const Shape& s) {
+        if (out.empty() || !mesh.present() || s.count > 256) return;
+        size_t first = out.size();
+        for (int i = 0; i < s.count; ++i) {
+            const auto& a = s.facet(i);
+            for (int j = i + 1; j < s.count; ++j) {
+                const auto& b = s.facet(j);
+                if (a.solid != b.solid || fabs(dot(a.n, b.n)) > 1.e-10) continue;
+                Vec axis = unit(cross(a.n, b.n));
+                bool duplicate = false;
+                for (size_t k = first; k < out.size() && !duplicate; ++k)
+                    for (auto& t : out[k].orbit)
+                        if (norm2(cross(t.n, axis)) < 1.e-19) {
+                            duplicate = true;
+                            break;
+                        }
+                if (duplicate || out.size() >= first + 16) continue;
+                SlabPilot r{};
+                r.n = axis;
+                r.u = a.n;
+                r.v = cross(axis, a.n);
+                r.turn = 1;
+                // Only the width of the control depends on this scale.
+                // Each echo has its own two projected aperture moments.
+                for (int l = 0; l < s.count; ++l) {
+                    auto& f = s.facet(l);
+                    if (f.solid != a.solid || fabs(dot(f.n, axis)) > 1.e-10) continue;
+                    Mask m{};
+                    m.fullFace(f, s.rims);
+                    Vec P{};
+                    r.width = fmax(r.width, equivalent(m, f, axis, P));
+                }
+                r.height = r.width;
+                if (!(r.width > 0.)) continue;
+                int mult = 0;
+                const auto& frame = out.front();
+                for (auto& image : frame.orbit) {
+                    auto op = [&](Vec w) {
+                        return image.n * dot(w, frame.n) + image.u * dot(w, frame.u) +
+                               image.v * dot(w, frame.v);
+                    };
+                    SlabChart t{op(r.n), op(r.u), op(r.v), 0., 0., 0., 1., 0, 0};
+                    if (norm2(cross(t.n, axis)) < 1.e-19) {
+                        ++mult;
+                        if (dot(t.n, axis) < 0.) r.reverseSymmetry = true;
+                    }
+                    r.orbit.push_back(t);
+                }
+                if (!mult) throw std::runtime_error("missing identity in mesh symmetries");
+                for (auto& t : r.orbit) t.mass = 1. / mult;
+                out.push_back(std::move(r));
+            }
+        }
+        // Each side represents half the roll. Exactly at the pole a
+        // single copy suffices, as its rotation has no preferred sign.
+        size_t end = out.size();
+        for (size_t i = first; i < end; ++i) {
+            if (out[i].reverseSymmetry) continue;
+            auto r = out[i];
+            r.n = -r.n;
+            r.v = -r.v;
+            r.turn = -1;
+            for (auto& t : r.orbit) {
+                t.n = -t.n;
+                t.v = -t.v;
+            }
+            out.push_back(std::move(r));
+        }
+    }
+    // Trace an entire coincident family in a single central incidence.
+    // The true field contains every beam at the requested solver depth.
+    // Here retain only rays with both the direction and first variation
+    // of the assumed reflection (or half-turn) in this chart.
+    void aligned(MeshPacket& row, const Mesh& mesh, const Shape& shape, double kH, double h, double c,
+                 double psi, int depth, double tau, double flux, double aperture) const {
+        Vec e = u * cos(psi) + v * sin(psi), f = v * cos(psi) - u * sin(psi);
+        Vec p = turn ? n : e, q = turn ? e : n, sy = cross(p, q);
+        Vec d = p * c - q * h, out = p * c + q * h;
+        Frame input{p * h + q * c, sy}, detector{q * c - p * h, sy};
+        Light l(0., 0.);
+        l.d = d;
+        l.axes = input;
+        Vec gx = turn ? (e * c - n * h) : u - n * (c * cos(psi) / h),
+            gy = turn ? f : v - n * (c * sin(psi) / h);
+        MeshTrace trace;
+        trace.run<true>(mesh, 0, l, shape.n, depth, tau, true, flux, aperture);
+        int order = turn ? 1 : -1;
+        auto map = [&](Vec w) { return (n * (2. * dot(w, n)) - w) * order; };
+        for (auto& hit : trace.output) {
+            auto& w = hit.wave;
+            if (norm2(w.d - out) > 1.e-18) continue;
+            auto& panel = shape.facet(hit.panel);
+            double area = panel.jacobian() * hit.support.area();
+            Vec X{};
+            Echo a{};
+            a.u = equivalent(hit.support, panel, gx, X) / width;
+            a.v = equivalent(hit.support, panel, gy, X) / height;
+            Vec I = X, mx = map(input.p), my = map(input.s);
+            // Tangential optical wavevector is continuous. Its derivative
+            // on either side is perpendicular to that side's carrier.
+            // Pull two independent tangents back along the stored path.
+            auto bend = [](Vec z, Vec target, Vec normal) {
+                return z - normal * (dot(z, target) / dot(normal, target));
+            };
+            Vec normal = panel.n;
+            int k = hit.pilot;
+            while (k > 0) {
+                const auto& hop = trace.hops[k - 1];
+                auto& side = shape.facet(hop.from);
+                mx = bend(mx, hop.d, normal);
+                my = bend(my, hop.d, normal);
+                // The centroid follows an affine projection to each plane.
+                I = I - hop.d * (dot(I - side.a, side.n) / dot(hop.d, side.n));
+                normal = side.n;
+                k = hop.parent;
+            }
+            if (!(norm2(bend(mx, d, normal) - input.p) + norm2(bend(my, d, normal) - input.s) <= 1.e-12))
+                continue;
+            Currents current{};
+            current.add(panel.n, w.d, 1., w.value);
+            a.A = current.project(detector) * (cis(kH * w.delay) * area);
+            // The first variation of optical phase is kH (dd.I - ds.X):
+            // internal contributions cancel across each flat boundary.
+            if (turn) {
+                a.xi = -(h * dot(n, I + X) + c * dot(q, I - X)) / width;
+                a.eta = -dot(f, I - X) / height;
+                a.omega = -kH * h * dot(f, I + X);
+            } else {
+                a.xi = -(dot(I + X, u) + c * cos(psi) * dot(I - X, n) / h) / width;
+                a.eta = -(dot(I + X, v) + c * sin(psi) * dot(I - X, n) / h) / height;
+                a.omega = c * kH * dot(I - X, f);
+            }
+            if (a.A.sq() > 0.) row.keep(a);
+        }
+    }
     static std::vector<SlabPilot> prepare(const Config& c, const Shape& s) {
         const auto& mesh = c.mesh;
         int order = mesh.present() ? mesh.order : 6;
@@ -86,6 +225,7 @@ struct SlabPilot {
                 }
             groups.push_back(std::move(g));
         }
+        if (c.cornerPairs()) axes(groups, mesh, s);
         return groups;
     }
     bool configure(SlabChart& t, const Shape& s, double h, double c) const {
@@ -242,6 +382,7 @@ struct SlabPilot {
     }
 };
 struct FacetControl {
+    int matchedBins = 0, turnBins = 0;
     Buffer<SlabChart> charts;
     Buffer<Packet> rows;
     FacetControl(Device& d) : charts(d), rows(d) {}
@@ -254,7 +395,8 @@ struct FacetControl {
         if (groups.empty()) return;
         struct Work {
             int id, group, first, count;
-            double h, c, scale;
+            double h, c, scale, K, limit;
+            bool matched;
         };
         std::vector<Work> jobs;
         std::vector<SlabChart> geom;
@@ -272,7 +414,20 @@ struct FacetControl {
                 SlabChart root{};
                 if (!g.configure(root, s, h, c) || (g.tilt >= 0 && depth < 2)) continue;
                 int count = cfg.theta[i] == 180. ? 1 : cfg.pairBins;
-                if (used + count > (size_t(1) << 21) || (used + count) > dev.budget / (4 * sizeof(Packet)))
+                bool matched = cfg.cornerPairs() && cfg.theta[i] >= 170. && depth >= 3;
+                double K = 0., limit = pi;
+                if (g.turn) {
+                    if (!matched || (g.turn < 0 && cfg.theta[i] == 180.)) continue;
+                    sx = kH * g.width;
+                    K = sy = cfg.theta[i] == 180. ? 0. : kH * g.height * c;
+                    if (K > 0.) limit = fmin(pi * .5, 4. * pi / K);
+                    count = 4 * cfg.pairBins;
+                }
+                if (matched) matchedBins += count;
+                if (g.turn) turnBins += count;
+                int pages = matched ? 2 : 1;
+                size_t slots = size_t(count) * pages;
+                if (used + slots > (size_t(1) << 21) || (used + slots) > dev.budget / (4 * sizeof(Packet)))
                     throw std::runtime_error(
                         "parallel-plane pilot exceeds memory budget, reduce --pair-control");
                 if (geom.size() + g.orbit.size() >
@@ -283,14 +438,21 @@ struct FacetControl {
                     g.configure(t, s, h, c);
                     t.sx = sx;
                     t.sy = sy;
-                    t.bound = sqrt(1. - 16. * pi * pi * (1. / (sx * sx) + 1. / (sy * sy)));
+                    t.pages = pages;
+                    t.turn = g.turn != 0;
+                    // If the symmetry orbit already contains -n, sample
+                    // the positive half of the roll on each oriented
+                    // copy. Exactly at the pole both signs coincide.
+                    if (g.reverseSymmetry && K > 0.) t.mass *= 2.;
+                    t.bound = t.turn ? limit : sqrt(1. - 16. * pi * pi * (1. / (sx * sx) + 1. / (sy * sy)));
                     t.offset = int(used);
                     t.count = count;
                     geom.push_back(t);
                     norm += t.mass;
                 }
-                jobs.push_back({i, a, int(used), count, h, c, norm / (4. * pi * sx * sy * count)});
-                used += count;
+                jobs.push_back({i, a, int(used), count, h, c,
+                                norm / (4. * pi * sx * (g.turn ? 1. : sy) * count), K, limit, matched});
+                used += slots;
             }
         }
         if (!used) return;
@@ -305,9 +467,20 @@ struct FacetControl {
                 Visibility eyes{mesh, {}, {}};
                 double step = 2. * pi / w.count;
                 for (int j = 0; j < w.count; ++j) {
-                    auto& row = data[w.first + j];
-                    g.gather(row, mesh, s, kH, w.h, w.c, (j + .5) * step, depth, flux, aperture, eyes);
-                    auto value = PairMean::cell(row, step);
+                    Mueller value{};
+                    if (w.matched) {
+                        MeshPacket bin{};
+                        g.aligned(bin, mesh, s, kH, w.h, w.c, (j + .5) * step, std::min(depth, 8), cfg.tau,
+                                  flux, aperture);
+                        for (int n = 0; n < bin.n; ++n)
+                            data[w.first + 2 * j + n / Packet::limit].keep(bin.entries[n]);
+                        value =
+                            g.turn ? PairMean::polarCell(bin, step, w.limit, w.K) : PairMean::cell(bin, step);
+                    } else {
+                        auto& row = data[w.first + j];
+                        g.gather(row, mesh, s, kH, w.h, w.c, (j + .5) * step, depth, flux, aperture, eyes);
+                        value = PairMean::cell(row, step);
+                    }
                     for (int j1 = 0; j1 < 16; ++j1) means[k].m[j1] += w.scale * value.m[j1];
                 }
             } catch (...) {

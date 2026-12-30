@@ -243,11 +243,59 @@ static void snellClosure() {
             }
     check(valid > 500, "too few tests of the oblique path");
 }
+// An arbitrary rotation or reflection of the entire chart must not alter
+// its integral. Sample both storage pages and the polar degeneracy.
+static double cornerBox(double K, int parity) {
+    constexpr int bins = 9, index = 7;
+    const Vec n = unit(Vec{.3, -.17, .72}), u = unit(cross(n, Vec{-.3, .4, .01})),
+              v = cross(n, u) * double(parity);
+    const double L = K > 0. ? fmin(4. * pi / K, pi * .5) : pi, step = 2. * pi / bins;
+    SlabChart t{n, u, v, 192., K, L, .25, 0, bins};
+    t.turn = true;
+    t.pages = 2;
+    std::vector<Packet> values(2 * bins);
+    MeshPacket row{};
+    for (int j = 0; j < 11; ++j) {
+        double g = 1. / (1 + j);
+        Jones A{{.5, .1}, {-.21, .17 * g}, {.36 * g, .12}, {-.05, -.4}};
+        row.keep({.1 + .08 * j, .08 + .034 * j, 2.4 * j, A * cis(4.7 * j) * Z{g, 0.}, .035 * j, -.021 * j});
+    }
+    for (int j = 0; j < row.n; ++j) values[2 * index + j / Packet::limit].keep(row.entries[j]);
+    Mueller ref{};
+    auto exact = PairMean::polarCell(row, step, L, K);
+    auto grid = gauss(40);
+    for (auto psi : grid) {
+        double z = step * (index + .5 * (1. + psi.t));
+        Vec e = u * cos(z) + v * sin(z), f = v * cos(z) - u * sin(z);
+        for (auto x : grid) {
+            double k = 4. * pi * x.t / t.sx, b = sqrt(1. - k * k);
+            Vec q = e * b + n * k;
+            for (auto roll : grid) {
+                double a = L * roll.t;
+                Vec p = ((n * b - e * k) * cos(a) - f * sin(a)) * (K > 0. ? .17 : 0.);
+                Jones wave{};
+                double weight;
+                check(t.sample(q, p, values.data(), wave, weight), "half-turn missed its own ray");
+                auto m = Mueller::from(wave);
+                double w = (.5 * psi.w) * (4. * pi * x.w) * (L * roll.w) * weight / t.mass;
+                for (int l = 0; l < 16; ++l) ref.m[l] += w * m.m[l];
+                if (K > 0.)
+                    check(!t.sample(q, -p, values.data(), wave, weight), "two copies of the same roll");
+            }
+        }
+    }
+    double err = 0.;
+    for (int j = 0; j < 16; ++j) err = fmax(err, fabs(exact.m[j] - ref.m[j]));
+    check(err < 1.e-9, "mesh half-turn integral");
+    return err;
+}
 int main() {
     double worst = 0.;
     // Verify taper, one empty width, rapid phase and the asymptotic
     // branch of Si independently from the packet example.
     snellClosure();
+    for (int sign : {-1, 1})
+        for (double K : {0., .02, 2., 18.7}) worst = std::max(worst, cornerBox(K, sign));
     for (int sign : {-1, 1})
         for (bool oblique : {true, false}) worst = std::max(worst, facetBox(oblique, sign));
     auto nodes = gauss(64);

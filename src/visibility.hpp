@@ -122,8 +122,16 @@ struct Visibility {
     }
 };
 struct MeshTrace {
+    // When preparing analytic controls only, keep the parent and the
+    // outgoing segment. The production rays retain their original layout.
+    struct Hop {
+        int from, parent;
+        Vec d;
+    };
+    std::vector<Hop> hops;
     std::vector<Mode> direct, output;
     Transport stats;
+    template <bool Record = false>
     void run(const Mesh& mesh, int pose, const Light& l, double index, int depth, double tau, bool projected,
              double minFlux, double aperture) {
         const int nfaces = int(mesh.panels.size());
@@ -165,12 +173,19 @@ struct MeshTrace {
                         visibility.clear(m, from, -1, ray.d, false, [&](const Mask& p) {
                             double area = p.area() * f.jacobian();
                             if (area * area * power * (1. + c * c) >= aperture * aperture)
-                                output.push_back({wave, p, mode.panel, 0});
+                                output.push_back({wave, p, mode.panel, mode.pilot});
                         });
                     }
                     if (level == depth || (!ray.ice && (mesh.convex || f.hull)) || power == 0.) continue;
                     double flux = power * m.area() * f.jacobian() * (ray.ice ? index : 1.) * fabs(c);
                     if (level && (power < cutoff || flux < minFlux)) continue;
+                    int parent = 0;
+                    if constexpr (Record) {
+                        if (hops.size() >= size_t(INT_MAX))
+                            throw std::runtime_error("beam history too large, reduce --pair-depth");
+                        hops.push_back({from, mode.pilot, ray.d});
+                        parent = int(hops.size());
+                    }
                     const auto bounds = Bounds::of(f, m);
                     const auto* list = mesh.neighbors.empty() ? nullptr : &mesh.neighbors[from];
                     const auto* dst = list ? (ray.ice ? &list->ice : &list->air) : nullptr;
@@ -187,8 +202,9 @@ struct MeshTrace {
                         push(f, g, ray.d, den, target, mesh.rims.data());
                         check_front(0, target.n > Mask::limit);
                         if (target.area() <= 1.e-17) continue;
-                        visibility.clear(target, k, from, -ray.d, ray.ice,
-                                         [&](const Mask& p) { next.push_back({wave, p, start + k, 0}); });
+                        visibility.clear(target, k, from, -ray.d, ray.ice, [&](const Mask& p) {
+                            next.push_back({wave, p, start + k, parent});
+                        });
                     }
                 }
             }

@@ -32,7 +32,8 @@ inline std::string runIdentity(const Config& c) {
     if (c.owen) s << "-owen";
     if (c.extendedLattice) s << "-e";
     if (c.mirrorControl) s << "-m";
-    if (c.pairBins && (c.mu > 0. || c.mesh.present())) s << (c.mu > 0. ? "-hollow-v2" : "-facets-v1");
+    if (c.pairBins && (c.mu > 0. || c.mesh.present()))
+        s << (c.mu > 0. ? "-hollow-v2" : c.cornerPairs() ? "-corners-v1" : "-facets-v1");
     if (c.pairBins) s << "-pairs-v1-" << c.pairBins << '-' << c.pairDepth << '-' << c.pairFineDepth;
     if (c.beamFocus) s << "-b1";
     if (c.coneFocus) s << "-cone2";

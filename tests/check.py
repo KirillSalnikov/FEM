@@ -157,7 +157,13 @@ def pair_control(*binaries):
                 common[common.index("--low-depth")+1] = 2
                 common[common.index("--mid-depth")+1] = 3
                 meta, dual, _ = run(binary, *common, "--pair-depth", 2, "--pair-fine-depth", 3)
-                base, out, _ = run(binary, *common, "--pair-depth", 3)
+                other = ["--pair-corners", "on"] if "--rosette-joined" in shape else []
+                base, out, _ = run(binary, *common, "--pair-depth", 3, *other)
+                if other:
+                    require(meta["half_turn_bins"] > 0 and base["matched_bins"] > base["half_turn_bins"],
+                            "rosette half-turn or plane continuations missing")
+                    legacy, _, _ = run(binary, *common, "--pair-depth", 3, "--pair-corners", "off")
+                    require(legacy["matched_bins"] == 0, "could not disable the corner control")
                 # The double reflection from both cavities needs three events
                 # after entry. Its additional strips appear only at depth 3.
                 require(base["pair_cells"] > 0 and base["pair_cells"] < meta["pair_cells"] <= 2 * base["pair_cells"],
@@ -166,13 +172,15 @@ def pair_control(*binaries):
                     require(meta["pair_cells"] < 2 * base["pair_cells"], "missing double-reflection strips")
                 require(compare(out, dual) < 3e-8, "pair controls fail to telescope " + str(shape))
                 schedule([180])
-                pole, isolated, _ = run(binary, *common, "--pair-depth", 3)
+                pole, isolated, _ = run(binary, *common, "--pair-depth", 3, *other)
                 require(pole["pair_cells"] > 0 and compare(out[-1:], isolated) < 3e-8,
                         "isolated pole " + str(shape))
                 if j == 0:
                     reference = out
                 else:
                     require(compare(out, reference) < 3e-8, "facet controls CPU/CUDA " + str(shape))
+        run(binaries[0], "--ka", 200, "--fullauto", "--pair-corners", "on", "--pair-control", 8, fail=True)
+        run(binaries[0], "--ka", 200, "--fullauto", "--pair-corners", "bad", fail=True)
         for extra in [("--mu", .8), ("--symmetry", "none"), ("--theta-range", 0, 174)]:
             run(binaries[0], "--ka", 1000, "--fullauto", "--sampling", "cone", *extra, fail=True)
 

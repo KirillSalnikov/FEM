@@ -701,7 +701,9 @@ class Integrator {
                 << ",\"pair_fine_depth\":" << c.pairFineDepth << ",\"pair_cells\":"
                 << (pairs.rays.size + finePairs.rays.size + pairs.tilted.rows.size +
                     finePairs.tilted.rows.size)
-                << ",\"pair_ms\":" << (pairs.setupMs + finePairs.setupMs);
+                << ",\"pair_ms\":" << (pairs.setupMs + finePairs.setupMs)
+                << ",\"matched_bins\":" << pairs.tilted.matchedBins + finePairs.tilted.matchedBins
+                << ",\"half_turn_bins\":" << pairs.tilted.turnBins + finePairs.tilted.turnBins;
         if (c.restore)
             out << ",\"restore_weak\":true,\"max_restored_count\":" << maxima[3]
                 << ",\"restored_batch\":" << levels[3].batch << ",\"min_restored\":" << c.minRestored;

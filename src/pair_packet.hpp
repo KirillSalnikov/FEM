@@ -15,8 +15,8 @@ struct Echo {
         return A * (cis(omega * t + xi * x + eta * y) * (specSinc(x * u) * specSinc(y * v)));
     }
 };
-struct Packet {
-    static constexpr int limit = 8;
+template <int Limit> struct EchoPacket {
+    static constexpr int limit = Limit;
     int n = 0;
     Echo entries[limit];
     // Rank only the pilot amplitudes, never the physical rays. The
@@ -37,6 +37,12 @@ struct Packet {
         return a;
     }
 };
+using Packet = EchoPacket<8>;
+using MeshPacket = EchoPacket<16>;
+EHD Jones rollJones(Jones A, double c, double s) {
+    const Jones R{{c, 0.}, {s, 0.}, {-s, 0.}, {c, 0.}};
+    return R * A * R;
+}
 // A chart of the direction q = (s-d)/(2 sin(theta/2)) near an arbitrary
 // reflecting plane. Transport the bisector p back to its central normal.
 struct SlabChart {
@@ -47,6 +53,14 @@ struct SlabChart {
     // the same entrance. cos(beta) n + sin(beta) u is the central q.
     // beta depends on the roll of the scattering plane.
     double oblique = 0., z0 = 0., z1 = 0.;
+    bool turn = false;
+    int pages = 1;
+    EHD Jones fieldAt(const Packet* data, int j, double x, double y, double t) const {
+        auto aim = data + offset + j * pages;
+        Jones out = aim->field(x, y, t);
+        if (pages == 2) out = out + aim[1].field(x, y, t);
+        return out;
+    }
     EHD bool centre(double ca2, double& sn, double& cs) const {
         double e = 1. - z1 * ca2;
         double t = (z0 - oblique * z1 * ca2) / e;
@@ -56,6 +70,25 @@ struct SlabChart {
     }
     EHD bool sample(Vec q, Vec p, const Packet* data, Jones& field, double& jac) const {
         double g = dot(q, n);
+        if (turn) {
+            double x = sx * g;
+            if (fabs(x) >= 4. * pi) return false;
+            double a = dot(q, u), b = dot(q, v);
+            double alpha = 0.;
+            if (sy > 0.) {
+                if (dot(p, n) < 0.) return false;
+                alpha = atan2(b * dot(p, u) - a * dot(p, v), dot(p, n));
+                if (fabs(alpha) > bound) return false;
+            }
+            double psi = atan2(b, a);
+            if (psi < 0.) psi += 2. * pi;
+            double step = 2. * pi / count;
+            int k = lo(int(psi / step), count - 1);
+            auto t = fieldAt(data, k, x, sy * alpha, psi - (k + .5) * step);
+            field = sy > 0. ? rollJones(t, cos(alpha), sin(alpha)) : t;
+            jac = mass;
+            return true;
+        }
         if (oblique > 0.) {
             double Y = dot(q, v), y = sy * Y;
             if (fabs(y) >= 4. * pi) return false;
@@ -70,7 +103,7 @@ struct SlabChart {
             if (psi < 0.) psi += 2. * pi;
             double step = 2. * pi / count;
             int j = lo(int(psi / step), count - 1);
-            field = data[offset + j].field(x, y, psi - step * (j + .5));
+            field = fieldAt(data, j, x, y, psi - step * (j + .5));
             jac = den * mass;
             return true;
         }
@@ -82,7 +115,7 @@ struct SlabChart {
         if (psi < 0.) psi += 2. * pi;
         double step = 2. * pi / count;
         int j = lo(int(psi / step), count - 1);
-        field = data[offset + j].field(x, y, psi - step * (j + .5));
+        field = fieldAt(data, j, x, y, psi - step * (j + .5));
         jac = g * mass;
         return true;
     }
@@ -100,10 +133,7 @@ struct RingTable {
     bool polar = false;
     double polarLimit = 0., polarW = 0., wallY = 4. * pi;
     int strips = 0;
-    EHD static Jones rotate(Jones A, double c, double s) {
-        const Jones R{{c, 0.}, {s, 0.}, {-s, 0.}, {c, 0.}};
-        return R * A * R;
-    }
+    EHD static Jones rotate(Jones A, double c, double s) { return rollJones(A, c, s); }
     EHD bool polarSample(Vec d, Vec s, int index, Jones& field) const {
         constexpr double z = .86602540378443864676;
         Vec n = index == 0 ? Vec{1., 0., 0.} : Vec{.5, index == 1 ? z : -z, 0.};

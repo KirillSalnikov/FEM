@@ -328,9 +328,9 @@ struct PairMean {
                 primitive(L * (delta + a - b)) - primitive(L * (delta - a + b))) /
                (2. * L * a * b);
     }
-    static Mueller cell(const Packet& t, double step, double Ly = 4. * pi) {
+    template <int N> static Mueller cell(const EchoPacket<N>& t, double step, double Ly = 4. * pi) {
         Mueller e{};
-        Mueller diag[Packet::limit]{};
+        Mueller diag[N]{};
         for (int i = 0; i < t.n; ++i) {
             auto& a = t.entries[i];
             diag[i] = Mueller::from(a.A);
@@ -349,7 +349,7 @@ struct PairMean {
     // The scattering plane rolls about q. The Mueller product of a pair
     // has five harmonics (0, +-2 and +-4). Integrate each at its shifted
     // frequency, then sum the five exact trigonometric coefficients.
-    static Mueller polarCell(const Packet& t, double step, double L, double K) {
+    template <int N> static Mueller polarCell(const EchoPacket<N>& t, double step, double L, double K) {
         Mueller out{};
         constexpr int count = 5;
         for (int i = 0; i < t.n; ++i) {
