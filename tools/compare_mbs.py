@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Compare a single FEM diagram or D6h transition matrix to MBS-fast. No rescaling."""
+"""Compare a single FEM diagram or transition matrix to MBS-fast. No rescaling."""
 
 import argparse
 import json
+import shutil
+import tempfile
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -10,44 +13,94 @@ import numpy as np
 from read_femt import Matrix
 
 
+def reference_rows(archive, name, rows, width, budget=1048576):
+    """Stream C-order NPZ rows, including when a full C1 block spans gigabytes."""
+    with archive.open(name + ".npy") as stream:
+        version = np.lib.format.read_magic(stream)
+        readers = {(1, 0): np.lib.format.read_array_header_1_0,
+                   (2, 0): np.lib.format.read_array_header_2_0}
+        if version not in readers:
+            raise ValueError(f"{name}: unsupported NPY version")
+        shape, fortran, dtype = readers[version](stream)
+        if shape != (rows, width) or dtype.kind != "c" or dtype.itemsize not in (8, 16):
+            raise ValueError(f"{name}: different mode counts or noncomplex sector")
+        if fortran and rows and width:
+            # Standard MBS-fast output is row-major. An independently
+            # repacked NPZ may instead store each column contiguously.
+            with tempfile.TemporaryFile() as backing:
+                shutil.copyfileobj(stream, backing, length=4 << 20)
+                if backing.tell() != rows * width * dtype.itemsize:
+                    raise ValueError(f"{name}: wrong coefficient count")
+                a = np.memmap(backing, dtype, "r", shape=shape, order="F")
+                step = max(1, budget // width)
+                for i in range(0, rows, step):
+                    yield i, np.array(a[i:i+step], dtype=np.complex128, copy=True, order="C")
+            return
+        if rows and width:
+            step = max(1, budget // width)
+            for i in range(0, rows, step):
+                n = min(step, rows - i)
+                raw = stream.read(n * width * dtype.itemsize)
+                a = np.frombuffer(raw, dtype=dtype).reshape(n, width)
+                yield i, a.astype(np.complex128, copy=True)
+        if stream.read(1):
+            raise ValueError(f"{name}: unexpected data after last row")
+
+
 def coefficient_error(fem, mbs):
     """Compare equal orders by rows, restoring the multiplicity of mirror sectors."""
     t = Matrix(fem)
     h = t.info
-    if not (h["rotations"] == 6 and h["vertical"] and h["horizontal"]):
-        raise ValueError("the NPZ comparison requires D6h symmetry in both files")
+    if t.shape[0] > t.shape[1]:
+        raise ValueError("MBS-fast reference needs lout <= lin")
     delta = norm = 0.
     with np.load(mbs, allow_pickle=False) as ref:
         if not np.array_equal(ref["modes"].T, t.in_modes):
             raise ValueError("different input modes")
-        l, m, p = t.in_modes.T
-        lookup = np.empty(t.shape[1], dtype=int)
-        for group in range(4):
-            for parity in range(2):
-                block = ref[f"s{group}p{parity}"]
-                ids = np.flatnonzero((m % 6 == group) & ((l + m + p) % 2 == parity))
+        names = set(ref.files) - {"modes"}
+    if names == {"s0p0"}:
+        # The file geometry path of MBS-fast stores all rows. FEM may use
+        # any verified subgroup. Count even entries forbidden in FEM.
+        groups, parities, symmetry = 1, 1, "C1"
+    elif names == {f"s{k}p0" for k in range(4)}:
+        groups, parities, symmetry = 4, 1, "C6v"
+    elif names == {f"s{k}p{p}" for k in range(4) for p in (0, 1)}:
+        groups, parities, symmetry = 4, 2, "D6h"
+    else:
+        raise ValueError("expected standard C1, C6v or D6h MBS-fast NPZ sectors")
+    if groups > 1 and (h["rotations"] != 6 or not h["vertical"] or
+                       bool(h["horizontal"]) != (parities == 2)):
+        raise ValueError("incompatible FEM and MBS-fast symmetry sectors")
+    l, m, p = t.in_modes.T
+    lookup = np.empty(t.shape[1], dtype=int)
+    with zipfile.ZipFile(mbs) as archive:
+        for group in range(groups):
+            for parity in range(parities):
+                ids = np.flatnonzero((m % (6 if groups > 1 else 1) == group)
+                                     & ((l + m + p) % parities == parity))
                 rows = ids[ids < t.shape[0]]
-                if t.shape[0] > t.shape[1] or block.shape != (len(rows), len(ids)):
-                    raise ValueError("different output modes or unsupported NPZ layout")
                 lookup.fill(-1)
                 lookup[ids] = np.arange(len(ids))
                 multiplier = 2 if group in (1, 2) else 1
-                seen = 0
-                for selected, cols, values in t.panels(rows):
-                    positions = lookup[cols]
-                    if (len(cols) != len(ids) or (positions < 0).any() or
-                            len(np.unique(positions)) != len(cols)):
-                        raise ValueError("invalid symmetry sector")
-                    ref64 = np.asarray(block[selected[:, None], positions], dtype=np.complex128)
-                    residual = values - ref64
-                    delta += multiplier * np.vdot(residual, residual).real
-                    norm += multiplier * np.vdot(ref64, ref64).real
-                    seen += len(selected)
-                if seen != len(rows):
-                    raise ValueError("incomplete symmetry sector")
+                name = f"s{group}p{parity}"
+                for start, reference in reference_rows(archive, name, len(rows), len(ids)):
+                    norm += multiplier * np.vdot(reference, reference).real
+                    subset = rows[start:start+len(reference)]
+                    seen = np.zeros(len(subset), dtype=bool)
+                    for selected, cols, values in t.panels(subset):
+                        positions = lookup[cols]
+                        if ((groups > 1 and len(cols) != len(ids)) or (positions < 0).any()
+                                or len(np.unique(positions)) != len(cols) or seen[selected].any()):
+                            raise ValueError("incompatible or duplicate symmetry entries")
+                        reference[np.ix_(selected, positions)] -= values
+                        seen[selected] = True
+                    if groups > 1 and not seen.all():
+                        raise ValueError("incomplete symmetry sector")
+                    delta += multiplier * np.vdot(reference, reference).real
     if not norm > 0. or not np.isfinite(norm + delta):
         raise ValueError("nonfinite data or vanishing reference")
-    return {"lin": h["lin"], "lout": h["lout"], "relative_frobenius_pct": 100*np.sqrt(delta / norm)}
+    return {"lin": h["lin"], "lout": h["lout"], "reference_group": symmetry,
+            "relative_frobenius_pct": 100*np.sqrt(delta / norm)}
 
 
 def table(path):

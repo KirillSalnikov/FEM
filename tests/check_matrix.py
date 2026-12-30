@@ -15,9 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from verify_scice import floors, pool, T7
 
 
-def generate(binary, root, name, symmetry):
+def generate(binary, root, name, symmetry, particle=("--mu", "0")):
     file = root / (name + ".csv")
-    cmd = [binary, "--ka", "3", "--mu", "0", "--tmatrix", "--lin", "10",
+    cmd = [binary, "--ka", "3", *particle, "--tmatrix", "--lin", "10",
            "--lout", "8", "--nt", "12", "--nphi", "24", "--nout", "10",
            "--depth", "3", "--theta-points", "19", "--symmetry", symmetry,
            "--output", str(file)]
@@ -64,6 +64,38 @@ def check(binary, root):
         np.savez(archive, **{k: v if k == "modes" else scale*v for k, v in blocks.items()})
         value = coefficient_error(path, archive)
         assert abs(value["relative_frobenius_pct"] - 100*(scale-1)/scale) < 1e-5
+    # A C1 archive includes the zero entries suppressed by FEM symmetry.
+    for order in ["C", "F"]:
+        values = np.array(restored, order=order)
+        np.savez_compressed(archive, modes=full.in_modes.T, s0p0=values)
+        value = coefficient_error(path, archive)
+        assert value["reference_group"] == "C1" and value["relative_frobenius_pct"] < 1e-8
+        forbidden = np.argwhere((m[:len(values), None] - m[None, :]) % 6)[0]
+        values[tuple(forbidden)] = 1+2j
+        np.savez(archive, modes=full.in_modes.T, s0p0=values)
+        changed = coefficient_error(path, archive)["relative_frobenius_pct"]
+        expected = 100*np.sqrt(5.) / np.linalg.norm(values)
+        np.testing.assert_allclose(changed, expected, rtol=1e-11)
+    # A bullet has a vertical mirror and rotations but no horizontal mirror.
+    tip = Path(__file__).resolve().parents[1] / "examples/meshes/tip6.particle"
+    m6 = generate(binary, root, "tip", "auto", ["--particle-file", str(tip)])
+    values = m6.apply(identity)
+    blocks = {"modes": m6.in_modes.T}
+    for group in range(4):
+        cols = np.flatnonzero(m % 6 == group)
+        rows = cols[cols < len(values)]
+        blocks[f"s{group}p0"] = values[np.ix_(rows, cols)]
+    np.savez(archive, **blocks)
+    value = coefficient_error(root / "tip_T.femt", archive)
+    assert value["reference_group"] == "C6v" and value["relative_frobenius_pct"] < 1e-8
+    for invalid in [dict(blocks, s0p0=values), dict(blocks, modes=m6.in_modes.T[:, ::-1])]:
+        np.savez(archive, **invalid)
+        try:
+            coefficient_error(root / "tip_T.femt", archive)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("incompatible reference matrix accepted")
     angles = angular_error(root / "compact.csv", root / "full.csv")
     assert angles["elements"] == 16 and angles["max_pct"] < 1e-5
     diagram = root / "value.csv"
