@@ -300,6 +300,7 @@ class Integrator {
         const Level& level = levels[id];
         Lattice rule = lattice;
         const bool back = c.prismFocus && ids.size() == 1 && c.theta[ids.front()] == 180.;
+        if (c.planeFocus && ids.size() == 1 && c.theta[ids.front()] == 180.) rule.focusPlanes(c.sizes[0]);
         if (back) rule.focusBackscatter(kH, c.diameter);
         bool cone = c.coneFocus && !back && c.theta[ids.front()] >= ConeDensity::angle;
         if (cone) rule.focusCone(kH, c.diameter, c.n, c.theta);
@@ -348,7 +349,7 @@ class Integrator {
             int end = first ? first * 2 : smallest;
             // Keep the 180-degree incidence proposal identical at all
             // levels, independent of which other rows still need work.
-            if (c.prismFocus && c.theta[active.back()] == 180. && active.size() > 1) {
+            if ((c.prismFocus || c.planeFocus) && c.theta[active.back()] == 180. && active.size() > 1) {
                 int last = active.back();
                 active.pop_back();
                 extend(id, first, end, {last});
@@ -672,6 +673,7 @@ class Integrator {
     void report(std::ostream& out) const {
         out << ",\"integration\":\"" << (c.adaptive ? "adaptive" : "plan") << "\",\"sampling\":\""
             << (c.beamFocus    ? "beams"
+                : c.planeFocus ? "planes"
                 : c.coneFocus  ? "cone"
                 : c.prismFocus ? "prism"
                 : c.focus      ? "hollow"

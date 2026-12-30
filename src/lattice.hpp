@@ -2,6 +2,7 @@
 #include "average.cuh"
 #include "owen.hpp"
 #include "cone.hpp"
+#include "plane_density.hpp"
 #include <array>
 #include <cstdint>
 #include <map>
@@ -89,6 +90,7 @@ struct Proposal {
     }
 };
 class Lattice {
+    PlaneDensity planes;
     uint32_t offset[shifts][3];
     int bits = 0;
     bool focused;
@@ -117,6 +119,7 @@ class Lattice {
         }
         while ((1 << bits) < phi) ++bits;
     }
+    void focusPlanes(double ka) { planes.setup(ka); }
     // At exact backscatter the outgoing azimuth cannot change the
     // observation direction. Concentrate incident azimuths near a side
     // normal and give a separate joint channel to horizontal incidence.
@@ -147,7 +150,9 @@ class Lattice {
             if (bits) w = (w >> bits) | (w << (32 - bits));
         }
         double weight = 1.;
-        if (cone.n)
+        if (planes.width > 0.)
+            weight = planes.apply(u, v, domain);
+        else if (cone.n)
             weight = cone.apply(u, v);
         else if (sideNormal) {
             double px = x.invert(u, .055, 0., 0.);

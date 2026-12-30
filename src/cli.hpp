@@ -1,5 +1,6 @@
 #pragma once
 #include "mesh.hpp"
+#include "plane_density.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -79,7 +80,9 @@ Isotropic orientation integration (one size, default projected, depth 24)
                             try --pair-control 32 --pair-fine-depth 4
   --restore-weak            add a paired level without flux and aperture screens
                             to --fast --fullauto (keeps --cutoff and depth)
-  --sampling auto|uniform|hollow|prism|cone|beams   importance density (auto)
+  --sampling auto|uniform|hollow|prism|cone|planes|beams
+                            importance density (auto). For a rosette at
+                            180 degrees try planes + --pair-control 32
       beams: convex, projected, CUDA mixed with 32 to 512 phi points
   --low-depth N            depth of the coupled control (4)
   --coarse-flux F          flux threshold for the control
@@ -168,6 +171,7 @@ struct Config {
     bool useSymmetry = true;
     bool restore = false;
     bool three = false, mbsLattice = false, prismFocus = false, beamFocus = false, coneFocus = false;
+    bool planeFocus = false;
     bool owen = false, extendedLattice = false, individual = false, mirrorControl = false;
     int midDepth = -1;
     double midFlux = 1.e-5, midAperture = 2.e-5;
@@ -588,12 +592,15 @@ struct Config {
                 throw std::invalid_argument("expected dyadic sample cap and 0 < rtol < 1");
             beamFocus = sampling == "beams";
             coneFocus = sampling == "cone";
-            if ((mesh.present() || !useSymmetry) && sampling != "auto" && sampling != "uniform" && !beamFocus)
+            planeFocus = sampling == "planes";
+            if ((mesh.present() || !useSymmetry) && sampling != "auto" && sampling != "uniform" &&
+                !planeFocus && !beamFocus)
                 throw std::invalid_argument(
-                    "for files or --symmetry none use uniform sampling (or beams for convex CUDA cases)");
+                    "for files or --symmetry none use uniform, planes or beams sampling");
             if (sampling != "auto" && sampling != "uniform" && sampling != "hollow" && sampling != "prism" &&
-                !coneFocus && !beamFocus)
-                throw std::invalid_argument("expected auto, uniform, hollow, prism, cone or beams sampling");
+                !coneFocus && !beamFocus && !planeFocus)
+                throw std::invalid_argument(
+                    "expected auto, uniform, hollow, prism, cone, planes or beams sampling");
             sweep = true;
             if (!explicitModel) projected = true;
             if (!explicitDepth && !cap) {
@@ -745,6 +752,11 @@ struct Config {
             if (batch > (1 << 24) / azimuths)
                 throw std::invalid_argument("reduce --batch for beams sampling");
         }
+        if (planeFocus && (!mesh.present() || !PlaneDensity::supports(domain)))
+            throw std::invalid_argument("planes sampling requires a mesh with an azimuth sector divisible by "
+                                        "45 degrees (try --symmetry none)");
+        if (planeFocus && (theta.empty() || theta.back() != 180.))
+            throw std::invalid_argument("planes sampling needs the backscatter angle at 180 degrees");
         if (coneFocus && (theta.empty() || theta.back() < 175.))
             throw std::invalid_argument("cone sampling needs at least one angle from 175 to 180 deg");
         if (multilevel() && theta.size() > 8192)
