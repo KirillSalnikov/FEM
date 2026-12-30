@@ -68,6 +68,7 @@ Isotropic orientation integration (one size, default projected, depth 24)
   --depth-check auto|sweep|D1,D2   compare two, eight or specified depths above D
   --depth-mode auto|shared|replay   reuse each depth prefix unless beam-guided (auto)
                             (auto: about 1.25 D and 2 D, at least D+8)
+  --depth-sampling native|returns  focus a hollow-column check crossing level 38
   --depth-samples N         paired incidences per shift (default 128, dyadic)
   --depth-rtol R            depth tolerance as a fraction of M11 (default --rtol)
   --min-plan FILE          minimum dyadic counts by angle in --fullauto (also --resume)
@@ -177,6 +178,7 @@ struct Config {
     int pairBins = 0, pairDepth = -1, pairFineDepth = -1;
     std::string depthMode = "auto";
     bool shareDepth() const { return depthMode == "shared" || (depthMode == "auto" && !beamFocus); }
+    bool depthReturns = false;
     int depthSamples = 128;
     std::vector<int> depthChecks;
     double depthTolerance = 0.;
@@ -447,6 +449,12 @@ struct Config {
                 explicitDepth = true;
                 automatic = v == "auto" && k == "--depth";
                 if (!automatic) depth = integer(v, 0, 8192);
+            } else if (k == "--depth-sampling") {
+                const auto p = next();
+                if (p != "native" && p != "returns")
+                    throw std::invalid_argument("expected --depth-sampling native or returns");
+                depthReturns = p == "returns";
+                depthParams = true;
             } else if (k == "--depth-mode") {
                 depthMode = next();
                 if (depthMode != "auto" && depthMode != "replay" && depthMode != "shared")
@@ -770,6 +778,12 @@ struct Config {
                 depthChecks.back() < depth + std::max(2, (depth + 1) / 2))
                 throw std::invalid_argument("use 2 to 8 depths up to 8192, ending at least "
                                             "max(2,ceil(depth/2)) above --depth");
+            if (depthReturns &&
+                (!focus || mesh.present() || mu <= 0. || depth >= 38 || depthChecks.back() < 38 ||
+                 n * sqrt(3.) * diameter >= std::hypot(4. * mu, sqrt(3.) * diameter)))
+                throw std::invalid_argument(
+                    "--depth-sampling returns requires a hollow column with "
+                    "an accessible axis, --sampling auto or hollow, and a depth check crossing 38");
         }
         if (cap && !automatic) throw std::invalid_argument("--max-depth requires automatic depth");
         if (lambda <= 0. || tau < 0. || tau >= 1.)

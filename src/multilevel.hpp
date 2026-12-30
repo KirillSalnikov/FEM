@@ -712,6 +712,7 @@ class Integrator {
         auto previousLattice = lattice;
         lattice = Lattice(checkSeed(), 2. / (kH * sqrt(1. + c.diameter * c.diameter)), c.azimuths, c.focus,
                           c.mbsLattice, c.extendedLattice, c.domain, c.owen);
+        if (c.depthReturns) lattice.focusOrbit(c.diameter, c.mu, c.n);
         const int n = c.depthSamples;
         std::vector<Counts> targets(baseline.size(), Counts{n, n, n, n});
         std::vector<std::vector<Replicas>> samplesByDepth;
@@ -895,7 +896,8 @@ class Integrator {
                                      : "unchecked")
             << "\",\"depth_checked\":" << (!depthTrials.empty() ? "true" : "false");
         if (!depthTrials.empty())
-            out << ",\"depth_passed\":" << (depthPassed() ? "true" : "false")
+            out << ",\"depth_passed\":" << (depthPassed() ? "true" : "false") << ",\"depth_sampling\":\""
+                << (c.depthReturns ? "returns" : "native") << "\""
                 << ",\"depth_seed\":" << checkSeed() << ",\"depth_samples\":" << c.depthSamples
                 << ",\"depth_mode\":\"" << (c.shareDepth() ? "shared" : "replay") << "\""
                 << ",\"depth_traced\":" << checkedIncidences << ",\"depth_check_ms\":" << depthMs

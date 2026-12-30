@@ -232,6 +232,24 @@ def depth_probe(*binaries):
                       ("--depth-check", "auto", "--depth-mode", "shared", "--sampling", "beams")]:
             run(binaries[0], *common, *extra, fail=True)
         run(binaries[0], "--ka", 200, "--depth-check", "auto", fail=True)
+        for extra in [("--depth-sampling", "orbit"), ("--depth-sampling","returns")]:
+            run(binaries[0], *common, "--depth-check", "auto", *extra, fail=True)
+        for binary in binaries:
+            hollow = ["--ka", "200", "--depth", "37", "--mu", ".8", "--diameter",".7",
+                      "--orientation-plan",str(plan), "--depth-check","38,56",
+                      "--depth-sampling","returns","--depth-samples","4", "--precision","double"]
+            native = None
+            for mode in ["shared","replay"]:
+                proc = subprocess.run([binary, *hollow, "--depth-mode", mode, "--output", str(out)],
+                                      capture_output=True,text=True)
+                require(proc.returncode in (0,4), "hollow return sampling rejected " + proc.stderr)
+                info=json.loads(proc.stdout)
+                require(info["depth_sampling"]=="returns", "missing hollow return proposal")
+                if native is None:
+                    native=info["depth_upper"]
+                else:
+                    require(abs(native-info["depth_upper"])<2.e-8, "hollow return replay")
+            run(binary, *hollow, "--sampling", "uniform", fail=True)
 
 
 def pair_control(*binaries):

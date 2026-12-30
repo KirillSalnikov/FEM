@@ -32,20 +32,22 @@ struct Peak {
 // regions. Return the density at the inverse CDF, not the CDF itself.
 struct Proposal {
     double s;
-    Peak spot, band;
+    Peak spot, band, orbit{.5, .04};
     double density(double x) const {
         double d = 1 + s - x;
         return s * (1 + s) / (d * d);
     }
-    double invert(double& t, double edge, double mass, double tail) const {
-        const double base = 1. - edge - mass - tail;
-        const bool lobes = mass != 0. || tail != 0.;
+    double invert(double& t, double edge, double mass, double tail, double echo = 0.) const {
+        const double base = 1. - edge - mass - tail - echo;
+        const bool lobes = mass != 0. || tail != 0. || echo != 0.;
         const auto cdf = [&](double x) {
             if (!lobes) return x * (base + edge * s / (1. + s - x));
-            return x * (base + edge * s / (1 + s - x)) + mass * spot.cdf(x) + tail * band.cdf(x);
+            return x * (base + edge * s / (1 + s - x)) + mass * spot.cdf(x) + tail * band.cdf(x) +
+                   (echo ? echo * orbit.cdf(x) : 0.);
         };
         const auto pdf = [&](double x) {
-            return base + edge * density(x) + mass * spot.pdf(x) + tail * band.pdf(x);
+            return base + edge * density(x) + mass * spot.pdf(x) + tail * band.pdf(x) +
+                   (echo ? echo * orbit.pdf(x) : 0.);
         };
         // At the backscatter pole F(x)=x[(1-edge)+edge*s/(1+s-x)].
         // Invert it using the smaller root without subtractive cancellation.
@@ -95,6 +97,7 @@ class Lattice {
     int bits = 0;
     bool focused;
     bool sideNormal = false;
+    double returnMass = 0.;
     ConeDensity cone;
     // The balanced generating vector was selected using the shortest
     // dual vectors of dyadic rules, before comparing the optical output.
@@ -118,6 +121,26 @@ class Lattice {
             for (auto& q : offset[i]) q = rnd();
         }
         while ((1 << bits) < phi) ++bits;
+    }
+    // Common antipodal eigenvector of three 37-reflection itineraries
+    // through the upper and lower pits. Snell's law maps the internal
+    // slope to external incidence on a vertical side. Finite path
+    // support is resolved by the original clipping kernels, as usual.
+    static double orbitCosine(double D, double mu, double n) {
+        const double a = sqrt(3.) * D;
+        return n * a / std::hypot(4. * mu, a);
+    }
+    void focusOrbit(double D, double mu, double n) {
+        const double z = orbitCosine(D, mu, n);
+        if (!focused || !(mu > 0. && z >= 0. && z < 1.) || domain.cosineRange != 1. ||
+            fabs(domain.gammaRange - pi / 6.) > 1e-12)
+            throw std::invalid_argument("return sampling requires an accessible hollow-column axis");
+        const double sb = sqrt(1. - z * z);
+        // A 1/38 radian angular width, mapped to (1-cos(beta),gamma/(pi/6)).
+        // Bound both widths at grazing or near-axial incidence.
+        returnMass = .15;
+        x.orbit = Peak{1. - z, std::max(1.e-6, sb / 38.)};
+        y.orbit = Peak{1., std::min(1., 1. / (38. * sb * domain.gammaRange))};
     }
     void focusPlanes(double ka) { planes.setup(ka); }
     // At exact backscatter the outgoing azimuth cannot change the
@@ -159,9 +182,10 @@ class Lattice {
             double py = y.invert(v, (.52 + .045 * x.density(u)) / px, 0., 0.);
             weight = 1. / (px * py);
         } else if (focused) {
-            double px = x.invert(u, .045, .07, .15);
-            double py = y.invert(v, (.015 + .03 * x.density(u)) / px, .07 * x.spot.pdf(u) / px,
-                                 .15 * x.band.pdf(u) / px);
+            double px = x.invert(u, .045, .07, .15, returnMass);
+            double py =
+                y.invert(v, (.015 + .03 * x.density(u)) / px, .07 * x.spot.pdf(u) / px,
+                         .15 * x.band.pdf(u) / px, returnMass ? returnMass * x.orbit.pdf(u) / px : 0.);
             weight = 1. / (px * py);
         }
         double t = 2. * pi * (w * 0x1p-32);
